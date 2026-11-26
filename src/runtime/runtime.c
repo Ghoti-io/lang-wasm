@@ -369,12 +369,22 @@ static bool wasm_deopt_reverse(GRCORE_Context *context,
   *out_raw = raw;
   return true;
 }
+/* Designated, so that a member runtime-core adds later is NULL here. The
+ * members left out are NULL or zero. No frame slot holds a reference
+ * (`slot_kind` is NULL, so every slot is raw), so there is no `codec` for a
+ * collector to decode one with. */
 static const GRCORE_EngineDescriptor descriptor = {
-    sizeof(GRCORE_EngineDescriptor), "lang-wasm", NULL, NULL, NULL,
-    {wasm_scope_count, wasm_scope, wasm_variable}, {0, 0, 0}, NULL, NULL,
-    wasm_deopt_convert, wasm_deopt_reverse, NULL,
-    {wasm_memory_count, wasm_memory_info, wasm_memory_read}, instruction_valid,
-    locate_scoped,function_name_scoped};
+    .size = sizeof(GRCORE_EngineDescriptor),
+    .name = "lang-wasm",
+    .scopes = {wasm_scope_count, wasm_scope, wasm_variable},
+    .decoder = {0, 0, 0},
+    .convert = wasm_deopt_convert,
+    .reverse = wasm_deopt_reverse,
+    .memory = {wasm_memory_count, wasm_memory_info, wasm_memory_read},
+    .instruction_valid = instruction_valid,
+    .locate_scoped = locate_scoped,
+    .function_name_scoped = function_name_scoped,
+};
 static GRCORE_EngineId find_wasm_engine(const GRCORE_Context *context) {
   for(GRCORE_EngineId id=1;id<=grcore_engine_count(context);id++)
     if(grcore_engine_descriptor(context,id)==&descriptor)return id;

@@ -256,7 +256,7 @@ endif
 endif
 TEST_INCLUDE := $(INCLUDE) $(RJIT_CFLAGS) $(RDBG_CFLAGS) $(RHEAP_CFLAGS)
 
-TEST_GATES ?= check-symbols check-aliasing check-stamps check-fp-contract check-labels check-edges check-wast-corpus check-benchmark-summarizer check-benchmark-runner fuzz-replay
+TEST_GATES ?= check-symbols check-aliasing check-stamps check-fp-contract check-labels check-edges check-wast-corpus check-benchmark-summarizer check-benchmark-runner fuzz-replay check-sanitizer-build
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1 --suppressions=tests/valgrind.supp
 
@@ -418,7 +418,7 @@ test-spec-relocate: $(SPEC_RELOCATE_APP) ## Run the spec-suite frame differentia
 		--gtest_brief=0 --gtest_color=no
 
 .PHONY: clean cloc docs docs-pdf coverage check-symbols check-stamps check-fp-contract check-aliasing check-labels check-edges check-wast-corpus check-install test-tsan test-gc-torture
-.PHONY: all install test test-quiet test-asan test-valgrind uninstall
+.PHONY: all install test test-quiet test-asan test-valgrind uninstall check-sanitizer-build
 .PHONY: fuzz fuzz-clean fuzz-replay help
 
 check-aliasing: ## Fail if -Wstrict-aliasing is not armed at level 1
@@ -651,6 +651,23 @@ ifeq ($(OS_NAME), Linux)
 	@printf '\nTSan suite clean.\n'
 else
 	@printf 'ThreadSanitizer builds are only supported on Linux\n' >&2; exit 1
+endif
+
+# The sanitizer trees are built with their own flags (-O1 and the
+# instrumentation), and with -Werror a warning that only those flags raise
+# fails test-asan or test-tsan while `make test` passes; that goes unseen until
+# someone runs one of them, because nothing else builds those trees. So `make
+# test` builds every ASan+UBSan and ThreadSanitizer test program, library
+# objects and test objects and the link, without running them: running is
+# test-asan's and test-tsan's job. test-tsan links against the plain
+# dependencies in PREFIX, so the link needs nothing built with ThreadSanitizer.
+# Linux only, where both sanitizers are part of the toolchain.
+check-sanitizer-build: ## Fail if the ASan+UBSan or ThreadSanitizer test programs stop building
+ifeq ($(OS_NAME), Linux)
+check-sanitizer-build: $(ASAN_TEST_EXECUTABLES) $(TSAN_TEST_EXECUTABLES)
+	@printf 'The ASan+UBSan and ThreadSanitizer test programs build.\n'
+else
+	@printf 'check-sanitizer-build: skipped (Linux only)\n'
 endif
 
 ####################################################################

@@ -1108,6 +1108,8 @@ struct SuspendDriver {
   uint32_t n=0;
   unsigned initial_calls=0,resume_calls=0,suspensions=0;
   bool abandon_first=false;
+  bool refuse_first=false;      // resume the first suspension with no caller: a refusal, which consumes it
+  GLWASM_Result refused=GLWASM_OK;
   bool frames_restored=true;     // the stack was as before the call at each suspension
   bool store_reentered=true;     // another invocation ran while suspended
   bool caller_frame_ok=true;     // the caller pushed and popped its own frame meanwhile
@@ -1152,6 +1154,13 @@ GRCORE_Step suspend_driver(GRCORE_Context *context,void *opaque){
         grcore_stack_pop(stack)!=GRCORE_OK)d->caller_frame_ok=false;
     if(d->abandon_first){
       glwasm_suspension_abandon(suspension);
+      d->result=GLWASM_ERR_SUSPENDED;
+      return GRCORE_STEP_FINISHED;
+    }
+    if(d->refuse_first){
+      GLWASM_Suspension *ignored=nullptr;count=1;
+      d->refused=glwasm_suspension_resume(suspension,context,0,0x5151,&value,
+          &count,&ignored);
       d->result=GLWASM_ERR_SUSPENDED;
       return GRCORE_STEP_FINISHED;
     }
@@ -1272,6 +1281,38 @@ TEST(WasmSuspension, AbandonRunsNoWasmCodeAndLeavesTheStoreUsable) {
     glwasm_runtime_destroy(d.wasm);
     glwasm_module_destroy(m);
   }
+}
+
+TEST(WasmSuspension, ARefusedResumeConsumesTheSuspension) {
+  SuspendDriver d;d.n=3;d.refuse_first=true;
+  GLWASM_Module *m=suspend_module();
+  ASSERT_NE(m,nullptr);
+  d.wasm=suspend_runtime(m,&d);
+  ASSERT_NE(d.wasm,nullptr);
+  GRCORE_Group *group=nullptr;
+  ASSERT_EQ(grcore_group_create(nullptr,nullptr,&group),GRCORE_OK);
+  ASSERT_EQ(budgeted_context(group,&d.context),GRCORE_OK);
+  ASSERT_EQ(grcore_engine_register(d.context,&fixture_engine,&d.caller),
+      GRCORE_OK);
+  GRCORE_EngineId wasm_engine=0;
+  ASSERT_EQ(glwasm_runtime_bind_boundary_context(d.wasm,d.context,
+      &wasm_engine),GLWASM_OK);
+  GRCORE_Outcome outcome{};
+  (void)grcore_run(d.context,suspend_driver,&d,&outcome);
+  /* Refused, and abandoned by the refusal: nothing to free here (a leak
+   * checker sees one if it was not), no resume callback, and the store runs
+   * a whole invocation again. */
+  EXPECT_EQ(d.refused,GLWASM_ERR_INVALID);
+  EXPECT_EQ(d.resume_calls,0u);
+  d.refuse_first=false;d.suspensions=0;d.n=2;
+  (void)grcore_run(d.context,suspend_driver,&d,&outcome);
+  EXPECT_EQ(d.result,GLWASM_OK);
+  EXPECT_EQ(d.value,1u+11u);
+  ASSERT_EQ(glwasm_runtime_unbind_boundary_context(d.wasm),GLWASM_OK);
+  EXPECT_EQ(grcore_context_destroy(d.context),GRCORE_OK);
+  EXPECT_EQ(grcore_group_destroy(group),GRCORE_OK);
+  glwasm_runtime_destroy(d.wasm);
+  glwasm_module_destroy(m);
 }
 
 TEST(WasmSuspension, AbandonedRunLeavesNoAfterEffect) {

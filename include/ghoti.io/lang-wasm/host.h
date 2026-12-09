@@ -513,13 +513,15 @@ GLWASM_API GLWASM_Result glwasm_runtime_invoke_suspendable(
  * Continue a suspended invocation in the context it was suspended in, from
  * inside a run of the calling engine. The frames are put back above a new
  * boundary activation and the suspending callback's resume callback is
- * called. `suspension` is consumed whatever the result. Result capacity rules
- * match ::glwasm_runtime_invoke_results (on ::GLWASM_ERR_LIMIT for capacity,
- * nothing is consumed). It may suspend again (`*out_next`).
+ * called. `suspension` is consumed whatever the result, a refusal included
+ * (a refused one is abandoned: no Wasm code runs), so the caller never owns
+ * it after the call. Result capacity rules match ::glwasm_runtime_invoke_results.
+ * It may suspend again (`*out_next`).
  *
- * @return As ::glwasm_runtime_invoke_suspendable. ::GLWASM_ERR_INVALID, with
- *   nothing consumed, for a NULL argument, another context, a context that is
- *   not running, or a store that is running or paused in an invocation.
+ * @return As ::glwasm_runtime_invoke_suspendable. ::GLWASM_ERR_INVALID for a
+ *   NULL argument, another context, a context that is not running, or a store
+ *   that is running or paused in an invocation; ::GLWASM_ERR_LIMIT for too
+ *   small a result array (`*result_count` is then the arity).
  */
 GLWASM_API GLWASM_Result glwasm_suspension_resume(
     GLWASM_Suspension *suspension,GRCORE_Context *context,

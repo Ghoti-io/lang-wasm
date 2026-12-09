@@ -5643,29 +5643,35 @@ GLWASM_Result glwasm_suspension_resume(GLWASM_Suspension *suspension,
     GRCORE_Context *context,GRCORE_EngineId caller,uintptr_t instance_token,
     uint64_t *results,uint32_t *result_count,
     GLWASM_Suspension **out_next){
-  if(!suspension||!out_next||!result_count||!caller||!instance_token||
-      context!=suspension->context)return GLWASM_ERR_INVALID;
+  if(!suspension)return GLWASM_ERR_INVALID;
+  /* Every refusal below consumes the suspension too, so that a caller never
+   * has to tell a refusal from a failure of the resumed code. */
+  if(!out_next||!result_count||!caller||!instance_token||
+      context!=suspension->context){
+    glwasm_suspension_abandon(suspension);return GLWASM_ERR_INVALID;}
   *out_next=NULL;
   GLWASM_Runtime *runtime=suspension->runtime;
   GLWASM_Store *store=runtime->store;
   if(store->run.active||store->nested_active||
-      grcore_context_state(context)!=GRCORE_CONTEXT_RUNNING)
-    return GLWASM_ERR_INVALID;
+      grcore_context_state(context)!=GRCORE_CONTEXT_RUNNING){
+    glwasm_suspension_abandon(suspension);return GLWASM_ERR_INVALID;}
   uint32_t capacity=*result_count;
   if(capacity<suspension->run.result_arity||
       (suspension->run.result_arity&&!results)){
-    *result_count=suspension->run.result_arity;return GLWASM_ERR_LIMIT;
+    *result_count=suspension->run.result_arity;
+    glwasm_suspension_abandon(suspension);return GLWASM_ERR_LIMIT;
   }
   GRCORE_EngineId wasm_engine=0;
   GLWASM_Result bound=glwasm_runtime_bind_boundary_context(runtime,context,
       &wasm_engine);
-  if(bound!=GLWASM_OK)return bound;
+  if(bound!=GLWASM_OK){glwasm_suspension_abandon(suspension);return bound;}
   GRCORE_Stack *stack=grcore_context_stack(context);
   size_t base=grcore_stack_frame_count(stack);
   GRCORE_BoundaryRef boundary={0};
   GRCORE_Result core=grcore_boundary_enter(stack,caller,wasm_engine,
       instance_token,true,&boundary);
-  if(core!=GRCORE_OK)return map_core_result(core);
+  if(core!=GRCORE_OK){
+    glwasm_suspension_abandon(suspension);return map_core_result(core);}
   store->nested_saved_run=store->run;
   store->nested_saved_token=runtime->boundary_token;
   store->nested_context=context;store->nested_caller=caller;

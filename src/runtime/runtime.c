@@ -1704,10 +1704,27 @@ static void wasm_jit_charge(void *environment, uint64_t amount) {
   (void)grcore_context_charge_fuel(context, amount);
 }
 
+/* A poll of Wasm code. A suspendable invocation runs inside a callback of
+ * the calling engine, which cannot pause there, so every poll of it is a
+ * runtime poll: it goes on or unwinds, and defers a pause to the calling
+ * engine's next guest poll, as the polls of that engine's own callbacks do.
+ * The verdict is never PAUSE then. */
+static GRCORE_Verdict wasm_poll(GRCORE_Context *ctx, const Run *run,
+    uint64_t identity, uint64_t offset) {
+  if (run && run->suspendable && run->ctx == ctx) {
+    GRCORE_Location location = {"wasm", offset <= INT_MAX ? (int)offset : INT_MAX};
+    return grcore_runtime_poll(ctx, 0, location) == GRCORE_OK ?
+        GRCORE_VERDICT_CONTINUE : GRCORE_VERDICT_UNWIND;
+  }
+  return grcore_stack_poll(ctx, identity, offset);
+}
+
 static uint32_t wasm_jit_poll(void *opaque_context, uint64_t function,
     uint64_t offset) {
   GRCORE_Context *context = opaque_context;
-  GRCORE_Verdict verdict = grcore_stack_poll(context, function, offset);
+  GRCORE_Verdict verdict = wasm_poll(context,
+      active_jit_runtime ? &active_jit_runtime->store->run : NULL, function,
+      offset);
   if (verdict == GRCORE_VERDICT_PAUSE) return 1u;
   if (verdict == GRCORE_VERDICT_UNWIND) return 2u;
   return 0u;
@@ -1817,6 +1834,10 @@ static GLWASM_Result call_host(GLWASM_Runtime *caller, const StoreFunc *f,
    * and retries this callback when the context resumes. */
   if(result_code==GLWASM_ERR_PAUSED && !binding->resume &&
       !binding->resume_results)return GLWASM_ERR_INVALID;
+  /* Nor can it pause inside a suspendable invocation, whose caller cannot
+   * pause there: such a binding suspends instead. */
+  if(result_code==GLWASM_ERR_PAUSED&&store->run.suspendable)
+    return GLWASM_ERR_INVALID;
   /* Only a suspendable invocation can be suspended, and only by a binding
    * that can be continued. */
   if(result_code==GLWASM_ERR_SUSPENDED&&((!binding->resume&&
@@ -3062,7 +3083,7 @@ static GRCORE_Step raise_trap(GRCORE_Context *ctx,Run *r,uint32_t fi,
     uint32_t pc,GLWASM_Trap trap){
   r->trap=trap;
   const GLWASM_Func *fn=&r->m->funcs[fi];
-  GRCORE_Verdict v=grcore_stack_poll(ctx,wasm_function_identity(r->m,fi),
+  GRCORE_Verdict v=wasm_poll(ctx,r,wasm_function_identity(r->m,fi),
       fn->translated->offsets[pc]);
   return v==GRCORE_VERDICT_UNWIND?GRCORE_STEP_UNWOUND:GRCORE_STEP_FINISHED;
 }
@@ -3405,7 +3426,9 @@ static GRCORE_Step finish_uncaught_exception(GRCORE_Context *ctx,Run *run,
   if(function<run->m->nfuncs&&run->m->funcs[function].translated&&
       pc<run->m->funcs[function].translated->offset_count)
     offset=run->m->funcs[function].translated->offsets[pc];
-  GRCORE_Verdict verdict=grcore_poll(ctx,(GRCORE_Location){"wasm",
+  GRCORE_Verdict verdict=run->suspendable&&run->ctx==ctx?
+      wasm_poll(ctx,run,0,offset):
+      grcore_poll(ctx,(GRCORE_Location){"wasm",
       offset<=INT_MAX?(int)offset:INT_MAX});
   if(verdict==GRCORE_VERDICT_UNWIND){
     run->error=GLWASM_ERR_LIMIT;
@@ -3649,7 +3672,7 @@ jit_entry_deoptimized:
     /* Every instruction boundary is a runtime-debug stop site. A resume skips
      * this same poll once, then executes the instruction without recharging. */
     if(!skip_charge) {
-      GRCORE_Verdict v=grcore_stack_poll(ctx,
+      GRCORE_Verdict v=wasm_poll(ctx,r,
           wasm_function_identity(r->m,fi),fn->translated->offsets[pc]);
       if(v==GRCORE_VERDICT_PAUSE){p=slots(s,grcore_stack_top(s));p[H_PC]=pc;p[H_SKIP_CHARGE]=1;return GRCORE_STEP_PAUSED;}
       if(v==GRCORE_VERDICT_UNWIND){r->error=GLWASM_ERR_LIMIT;return GRCORE_STEP_UNWOUND;}
@@ -3971,7 +3994,7 @@ jit_entry_deoptimized:
           r->bulk_done+=chunk;
           if(r->bulk_done<r->bulk_len) {
             grcore_context_charge_fuel(ctx,chunk);
-            GRCORE_Verdict verdict=grcore_stack_poll(ctx,
+            GRCORE_Verdict verdict=wasm_poll(ctx,r,
                 wasm_function_identity(r->m,fi),
                 fn->translated->offsets[pc]);
             if(verdict==GRCORE_VERDICT_PAUSE) {
@@ -4074,7 +4097,7 @@ jit_entry_deoptimized:
           r->bulk_done+=count;
           if(r->bulk_done<r->bulk_len) {
             grcore_context_charge_fuel(ctx,count);
-            GRCORE_Verdict verdict=grcore_stack_poll(ctx,
+            GRCORE_Verdict verdict=wasm_poll(ctx,r,
                 wasm_function_identity(r->m,fi),fn->translated->offsets[pc]);
             if(verdict==GRCORE_VERDICT_PAUSE) {
               p=slots(s,grcore_stack_top(s));p[H_PC]=pc;p[H_SKIP_CHARGE]=1;

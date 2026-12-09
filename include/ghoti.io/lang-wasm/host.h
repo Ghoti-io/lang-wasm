@@ -495,7 +495,16 @@ typedef struct GLWASM_Suspension GLWASM_Suspension;
  * of the suspending binding is called with the same call and supplies the
  * callback's results.
  *
- * A poll inside the export behaves as for ::glwasm_runtime_invoke_nested_results.
+ * The calling engine is inside one of its callbacks, where it cannot pause,
+ * so every poll of the invocation is a runtime poll (::grcore_runtime_poll),
+ * as the polls of the calling engine's own callbacks are: it goes on or
+ * unwinds (a budget, a terminate request), and a pause, a debugger stop
+ * included, is never taken inside the invocation. What becomes of the pause is
+ * the runtime poll's rule: deferred to the calling engine's next guest poll
+ * where runtime-core defers one, an unwind with ::GLWASM_ERR_LIMIT where it
+ * does not. For the same reason a host callback may not return
+ * ::GLWASM_ERR_PAUSED inside it (the call fails with ::GLWASM_ERR_INVALID);
+ * it suspends instead.
  *
  * @return ::GLWASM_OK; ::GLWASM_ERR_SUSPENDED with `*out_suspension` set; or a
  *   failure as ::glwasm_runtime_invoke_nested_results reports it.

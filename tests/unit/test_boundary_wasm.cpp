@@ -9,6 +9,7 @@
 #include <ghoti.io/runtime-core/a/registry.h>
 #include <ghoti.io/runtime-core/a/stack.h>
 #include <ghoti.io/runtime-core/a/unwind.h>
+#include <ghoti.io/runtime-core/b/request.h>
 #include <ghoti.io/runtime-core/b/context.h>
 #include <ghoti.io/runtime-core/b/key.h>
 #include <ghoti.io/runtime-core/b/request.h>
@@ -1108,6 +1109,7 @@ struct SuspendDriver {
   uint32_t n=0;
   unsigned initial_calls=0,resume_calls=0,suspensions=0;
   bool abandon_first=false;
+  bool ask_pauses=false;        // the import answers PAUSED instead of suspending
   bool refuse_first=false;      // resume the first suspension with no caller: a refusal, which consumes it
   GLWASM_Result refused=GLWASM_OK;
   bool frames_restored=true;     // the stack was as before the call at each suspension
@@ -1121,7 +1123,7 @@ GLWASM_Result suspend_ask(const GLWASM_HostCall *call,uint64_t *out){
   auto *d=static_cast<SuspendDriver *>(call->user);
   ++d->initial_calls;
   if(out)*out=0;
-  return GLWASM_ERR_SUSPENDED;
+  return d->ask_pauses?GLWASM_ERR_PAUSED:GLWASM_ERR_SUSPENDED;
 }
 
 GLWASM_Result suspend_answer(const GLWASM_HostCall *call,uint64_t *out){
@@ -1186,7 +1188,12 @@ GLWASM_Module *suspend_module(){
       "    (local.set $i (i32.add (local.get $i) (i32.const 1))) "
       "    (br $l))) "
       "  (global.set $after (i32.const 1)) (local.get $acc)) "
-      "(func (export \"after\") (result i32) (global.get $after)))";
+      "(func (export \"after\") (result i32) (global.get $after)) "
+      "(func (export \"spin\") (param $n i32) (result i32) (local $i i32) "
+      "  (block $done (loop $l "
+      "    (br_if $done (i32.ge_u (local.get $i) (local.get $n))) "
+      "    (local.set $i (i32.add (local.get $i) (i32.const 1))) "
+      "    (br $l))) (local.get $i)))";
   GLWASM_Module *m=nullptr;
   if(glwasm_wat_module_parse(source,sizeof(source)-1,nullptr,nullptr,nullptr,
       &m)!=GLWASM_OK)return nullptr;
@@ -1309,6 +1316,118 @@ TEST(WasmSuspension, ARefusedResumeConsumesTheSuspension) {
   EXPECT_EQ(d.result,GLWASM_OK);
   EXPECT_EQ(d.value,1u+11u);
   ASSERT_EQ(glwasm_runtime_unbind_boundary_context(d.wasm),GLWASM_OK);
+  EXPECT_EQ(grcore_context_destroy(d.context),GRCORE_OK);
+  EXPECT_EQ(grcore_group_destroy(group),GRCORE_OK);
+  glwasm_runtime_destroy(d.wasm);
+  glwasm_module_destroy(m);
+}
+
+/* A suspendable invocation of a loop with a request posted before it: the
+ * request is the calling engine's to take. */
+struct SpinDriver {
+  GLWASM_Runtime *wasm=nullptr;
+  GRCORE_EngineId caller=0;
+  GRCORE_RequestKind kind=GRCORE_REQUEST_INTERRUPT;
+  int entries=0;
+  GLWASM_Result result=GLWASM_ERR_INTERNAL;
+  uint64_t value=0;
+  GRCORE_Verdict caller_poll=GRCORE_VERDICT_CONTINUE;
+};
+
+GRCORE_Step spin_driver(GRCORE_Context *context,void *opaque){
+  auto *d=static_cast<SpinDriver *>(opaque);
+  if(d->entries++)return GRCORE_STEP_FINISHED;  /* resumed after the pause */
+  GRCORE_Port *port=nullptr;
+  if(grcore_context_port(context,&port)!=GRCORE_OK)return GRCORE_STEP_UNWOUND;
+  (void)grcore_port_post(port,d->kind);
+  grcore_port_release(port);
+  uint64_t argument=5000,value=0;uint32_t count=1;
+  GLWASM_Suspension *suspension=nullptr;
+  d->result=glwasm_runtime_invoke_suspendable(d->wasm,context,d->caller,
+      0x5353,"spin",&argument,1,&value,&count,&suspension);
+  d->value=value;
+  if(d->result!=GLWASM_OK)return GRCORE_STEP_UNWOUND;
+  /* The caller's own guest poll takes the pause the invocation deferred. */
+  const GRCORE_Location at={"caller",1};
+  d->caller_poll=grcore_poll(context,at);
+  return d->caller_poll==GRCORE_VERDICT_PAUSE?GRCORE_STEP_PAUSED:
+      GRCORE_STEP_FINISHED;
+}
+
+TEST(WasmSuspension, APauseIsNeverTakenInsideTheInvocation) {
+  for(GLWASM_TestJitMode mode:{GLWASM_TEST_JIT_INTERPRETER,GLWASM_TEST_JIT_REQUIRE}){
+    SCOPED_TRACE(mode);
+    SuspendDriver unused;
+    GLWASM_Module *m=suspend_module();
+    ASSERT_NE(m,nullptr);
+    SpinDriver d;
+    d.wasm=suspend_runtime(m,&unused);
+    ASSERT_NE(d.wasm,nullptr);
+    ASSERT_EQ(glwasm_runtime_test_set_jit_mode(d.wasm,mode),GLWASM_OK);
+    GRCORE_Group *group=nullptr;GRCORE_Context *context=nullptr;
+    ASSERT_EQ(grcore_group_create(nullptr,nullptr,&group),GRCORE_OK);
+    ASSERT_EQ(budgeted_context(group,&context),GRCORE_OK);
+    ASSERT_EQ(grcore_engine_register(context,&fixture_engine,&d.caller),
+        GRCORE_OK);
+    GRCORE_EngineId wasm_engine=0;
+    ASSERT_EQ(glwasm_runtime_bind_boundary_context(d.wasm,context,
+        &wasm_engine),GLWASM_OK);
+    GRCORE_Outcome outcome{};
+#ifdef grcore_context_pause_deferred
+    ASSERT_EQ(grcore_run(context,spin_driver,&d,&outcome),GRCORE_OK);
+    /* A runtime-core whose runtime poll defers a pause: the loop ran to its
+     * end through every poll, and the pause was left for the caller, whose
+     * own poll took it. */
+    EXPECT_EQ(d.result,GLWASM_OK);
+    EXPECT_EQ(d.value,5000u);
+    EXPECT_EQ(d.caller_poll,GRCORE_VERDICT_PAUSE);
+    EXPECT_EQ(outcome,GRCORE_OUTCOME_PAUSED);
+    ASSERT_EQ(grcore_resume(context,&outcome),GRCORE_OK);
+    EXPECT_EQ(outcome,GRCORE_OUTCOME_FINISHED);
+#else
+    /* A runtime-core whose runtime poll refuses a pause: the invocation
+     * unwinds with a limit, as a native's poll does, and never pauses with
+     * its frames on the caller's stack. */
+    (void)grcore_run(context,spin_driver,&d,&outcome);
+    EXPECT_EQ(d.result,GLWASM_ERR_LIMIT);
+    EXPECT_NE(d.value,5000u);
+    EXPECT_NE(outcome,GRCORE_OUTCOME_PAUSED);
+#endif
+    /* A terminate request is not deferred: the invocation unwinds. */
+    d.kind=GRCORE_REQUEST_TERMINATE;d.entries=0;d.value=0;
+    (void)grcore_run(context,spin_driver,&d,&outcome);
+    EXPECT_NE(d.result,GLWASM_OK);
+    EXPECT_NE(d.value,5000u);
+    EXPECT_NE(outcome,GRCORE_OUTCOME_PAUSED);
+    (void)glwasm_runtime_unbind_boundary_context(d.wasm);
+    EXPECT_EQ(grcore_context_destroy(context),GRCORE_OK);
+    EXPECT_EQ(grcore_group_destroy(group),GRCORE_OK);
+    glwasm_runtime_destroy(d.wasm);
+    glwasm_module_destroy(m);
+  }
+}
+
+TEST(WasmSuspension, AHostCallbackCannotPauseInsideASuspendableInvocation) {
+  SuspendDriver d;d.n=2;d.ask_pauses=true;
+  GLWASM_Module *m=suspend_module();
+  ASSERT_NE(m,nullptr);
+  d.wasm=suspend_runtime(m,&d);
+  ASSERT_NE(d.wasm,nullptr);
+  GRCORE_Group *group=nullptr;
+  ASSERT_EQ(grcore_group_create(nullptr,nullptr,&group),GRCORE_OK);
+  ASSERT_EQ(budgeted_context(group,&d.context),GRCORE_OK);
+  ASSERT_EQ(grcore_engine_register(d.context,&fixture_engine,&d.caller),
+      GRCORE_OK);
+  GRCORE_EngineId wasm_engine=0;
+  ASSERT_EQ(glwasm_runtime_bind_boundary_context(d.wasm,d.context,
+      &wasm_engine),GLWASM_OK);
+  GRCORE_Outcome outcome{};
+  (void)grcore_run(d.context,suspend_driver,&d,&outcome);
+  EXPECT_NE(d.result,GLWASM_OK);
+  EXPECT_NE(d.result,GLWASM_ERR_PAUSED);
+  EXPECT_EQ(d.suspensions,0u);
+  EXPECT_NE(outcome,GRCORE_OUTCOME_PAUSED);
+  (void)glwasm_runtime_unbind_boundary_context(d.wasm);
   EXPECT_EQ(grcore_context_destroy(d.context),GRCORE_OK);
   EXPECT_EQ(grcore_group_destroy(group),GRCORE_OK);
   glwasm_runtime_destroy(d.wasm);

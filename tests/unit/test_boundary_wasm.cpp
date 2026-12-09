@@ -1330,3 +1330,56 @@ TEST(WasmSuspension, SuspendingOutsideASuspendableInvocationIsRefused) {
   glwasm_runtime_destroy(d.wasm);
   glwasm_module_destroy(m);
 }
+
+TEST(WasmExportType, AnExportsFunctionTypeIsReadAsHostValueTypes) {
+  static const uint8_t source[]=
+      "(module (memory 1) "
+      "(func (export \"op\") (param externref externref i32 i64) "
+      "  (result i32 externref) (i32.const 0) (local.get 0)) "
+      "(func (export \"none\")) "
+      "(func (export \"floats\") (param f32 f64) (result f64) (local.get 1)) "
+      "(export \"mem\" (memory 0)))";
+  GLWASM_Module *m=nullptr;
+  ASSERT_EQ(glwasm_wat_module_parse(source,sizeof(source)-1,nullptr,nullptr,
+      nullptr,&m),GLWASM_OK);
+  GLWASM_HostValueType params[4]={},results[2]={};
+  uint32_t np=4,nr=2;
+  ASSERT_EQ(glwasm_module_export_function_type(m,"op",2,params,&np,results,
+      &nr),GLWASM_OK);
+  ASSERT_EQ(np,4u);ASSERT_EQ(nr,2u);
+  EXPECT_EQ(params[0],GLWASM_HOST_EXTERNREF);
+  EXPECT_EQ(params[1],GLWASM_HOST_EXTERNREF);
+  EXPECT_EQ(params[2],GLWASM_HOST_I32);
+  EXPECT_EQ(params[3],GLWASM_HOST_I64);
+  EXPECT_EQ(results[0],GLWASM_HOST_I32);
+  EXPECT_EQ(results[1],GLWASM_HOST_EXTERNREF);
+  /* Too small an array: the counts, nothing else. */
+  GLWASM_HostValueType one[1]={GLWASM_HOST_F32};
+  np=1;nr=2;
+  EXPECT_EQ(glwasm_module_export_function_type(m,"op",2,one,&np,results,&nr),
+      GLWASM_ERR_LIMIT);
+  EXPECT_EQ(np,4u);EXPECT_EQ(nr,2u);EXPECT_EQ(one[0],GLWASM_HOST_F32);
+  /* Counts only. */
+  np=0;nr=0;
+  EXPECT_EQ(glwasm_module_export_function_type(m,"none",4,nullptr,&np,nullptr,
+      &nr),GLWASM_OK);
+  EXPECT_EQ(np,0u);EXPECT_EQ(nr,0u);
+  np=2;nr=1;
+  EXPECT_EQ(glwasm_module_export_function_type(m,"floats",6,params,&np,results,
+      &nr),GLWASM_OK);
+  EXPECT_EQ(params[0],GLWASM_HOST_F32);EXPECT_EQ(params[1],GLWASM_HOST_F64);
+  EXPECT_EQ(results[0],GLWASM_HOST_F64);
+  /* A memory export, a prefix of a name and an absent name are not functions. */
+  np=4;nr=2;
+  EXPECT_EQ(glwasm_module_export_function_type(m,"mem",3,params,&np,results,
+      &nr),GLWASM_ERR_INVALID);
+  EXPECT_EQ(glwasm_module_export_function_type(m,"o",1,params,&np,results,
+      &nr),GLWASM_ERR_INVALID);
+  EXPECT_EQ(glwasm_module_export_function_type(m,"absent",6,params,&np,results,
+      &nr),GLWASM_ERR_INVALID);
+  EXPECT_EQ(glwasm_module_export_function_type(nullptr,"op",2,params,&np,
+      results,&nr),GLWASM_ERR_INVALID);
+  EXPECT_EQ(glwasm_module_export_function_type(m,"op",2,params,nullptr,
+      results,&nr),GLWASM_ERR_INVALID);
+  glwasm_module_destroy(m);
+}

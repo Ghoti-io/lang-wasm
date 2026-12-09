@@ -5599,6 +5599,39 @@ GLWASM_Runtime *glwasm_suspension_runtime(const GLWASM_Suspension *suspension){
   return suspension?suspension->runtime:NULL;
 }
 
+GLWASM_Result glwasm_module_export_function_type(const GLWASM_Module *module,
+    const char *name,size_t length,GLWASM_HostValueType *params,
+    uint32_t *param_count,GLWASM_HostValueType *results,
+    uint32_t *result_count){
+  if(!module||!name||!param_count||!result_count)return GLWASM_ERR_INVALID;
+  const GLWASM_TypeDef *type=NULL;
+  for(uint32_t i=0;i<module->nexports;i++){
+    const GLWASM_Export *item=&module->exports[i];
+    if(item->kind==GLWASM_EXT_FUNC&&item->name.length==length&&
+        (length==0||!memcmp(item->name.bytes,name,length))){
+      if(item->index>=module->nfuncs||
+          module->funcs[item->index].type_index>=module->ntypes)
+        return GLWASM_ERR_INVALID;
+      type=&module->types[module->funcs[item->index].type_index];
+      break;
+    }
+  }
+  if(!type)return GLWASM_ERR_INVALID;
+  for(uint32_t i=0;i<type->nparams;i++)
+    if(!host_value_type(type->params[i]))return GLWASM_ERR_UNSUPPORTED;
+  for(uint32_t i=0;i<type->nresults;i++)
+    if(!host_value_type(type->results[i]))return GLWASM_ERR_UNSUPPORTED;
+  uint32_t pcap=*param_count,rcap=*result_count;
+  *param_count=type->nparams;*result_count=type->nresults;
+  if(pcap<type->nparams||rcap<type->nresults||(type->nparams&&!params)||
+      (type->nresults&&!results))
+    return GLWASM_ERR_LIMIT;
+  for(uint32_t i=0;i<type->nparams;i++)params[i]=host_value_type(type->params[i]);
+  for(uint32_t i=0;i<type->nresults;i++)
+    results[i]=host_value_type(type->results[i]);
+  return GLWASM_OK;
+}
+
 void glwasm_suspension_abandon(GLWASM_Suspension *suspension){
   if(!suspension)return;
   if(suspension->run.args)

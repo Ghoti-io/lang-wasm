@@ -538,6 +538,26 @@ GLWASM_API void glwasm_suspension_abandon(GLWASM_Suspension *suspension);
 GLWASM_API GLWASM_Runtime * glwasm_suspension_runtime(
     const GLWASM_Suspension *suspension);
 
+/**
+ * The function type of a module's exported function, as host value types, so
+ * that a host can check an export against the signature it will call it with
+ * before it instantiates the module.
+ *
+ * `param_count` and `result_count` are in-out: on entry the capacity of
+ * `params` and `results` (either array may be NULL with a capacity of 0), on
+ * return the function's counts. The arrays are written only when both fit.
+ *
+ * @return ::GLWASM_OK; ::GLWASM_ERR_INVALID for a NULL module, name or count,
+ *   or a name that is not a function export; ::GLWASM_ERR_LIMIT when an array
+ *   is too small (the counts are written, nothing else);
+ *   ::GLWASM_ERR_UNSUPPORTED when a parameter or result has no host value type
+ *   (a `v128`, or a reference to a concrete type).
+ */
+GLWASM_API GLWASM_Result glwasm_module_export_function_type(
+    const GLWASM_Module *module,const char *name,size_t length,
+    GLWASM_HostValueType *params,uint32_t *param_count,
+    GLWASM_HostValueType *results,uint32_t *result_count);
+
 #ifdef __cplusplus
 }
 #endif

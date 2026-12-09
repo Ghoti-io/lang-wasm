@@ -97,6 +97,7 @@
 #define glwasm_suspension_resume GHOTIIO_LANG_WASM(glwasm_suspension_resume)
 #define glwasm_suspension_abandon GHOTIIO_LANG_WASM(glwasm_suspension_abandon)
 #define glwasm_suspension_runtime GHOTIIO_LANG_WASM(glwasm_suspension_runtime)
+#define glwasm_module_export_function_type GHOTIIO_LANG_WASM(glwasm_module_export_function_type)
 #define glwasm_runtime_snapshot GHOTIIO_LANG_WASM(glwasm_runtime_snapshot)
 #define glwasm_runtime_restore GHOTIIO_LANG_WASM(glwasm_runtime_restore)
 #define glwasm_snapshot_release GHOTIIO_LANG_WASM(glwasm_snapshot_release)

@@ -118,7 +118,9 @@ GLWASM_API GLWASM_Result glwasm_runtime_unbind_boundary_context(
     GLWASM_Runtime *runtime);
 
 /** Scalar compatibility callback. It supports zero or one result. Return
- * ::GLWASM_ERR_PAUSED only when the import binding also supplies `resume`.
+ * ::GLWASM_ERR_PAUSED, or ::GLWASM_ERR_SUSPENDED inside an invocation made by
+ * ::glwasm_runtime_invoke_suspendable, only when the import binding also
+ * supplies `resume`.
  * Side effects completed before that return remain complete. */
 typedef GLWASM_Result (*GLWASM_HostFunction)(
     const GLWASM_HostCall *call, uint64_t *result);
@@ -464,6 +466,77 @@ GLWASM_API GLWASM_Result glwasm_runtime_resume_nested(
 GLWASM_API GLWASM_Result glwasm_runtime_resume_nested_results(
     GLWASM_Runtime *runtime,GRCORE_Context *context,GRCORE_EngineId caller,
     uintptr_t instance_token,uint64_t *results,uint32_t *result_count);
+
+/**
+ * An invocation that a host callback suspended: its Wasm frames, held off the
+ * caller's stack until it is resumed or abandoned. Owned by the caller; one
+ * of ::glwasm_suspension_resume and ::glwasm_suspension_abandon consumes it.
+ */
+typedef struct GLWASM_Suspension GLWASM_Suspension;
+
+/**
+ * Invoke a named export as ::glwasm_runtime_invoke_nested_results does, from
+ * inside a run of the calling engine (the context must be running), so that
+ * a host callback the export reaches may *suspend* it instead of pausing the
+ * context.
+ *
+ * A host callback suspends by returning ::GLWASM_ERR_SUSPENDED; its import
+ * binding must supply a resume callback, as for a pause. The invocation then
+ * stops at the callback's call site exactly as at a pause, but no
+ * runtime-core poll is made and the context does not pause: every Wasm frame
+ * of the invocation (compiled frames are first rebuilt as interpreter frames)
+ * is moved off the context's stack into a ::GLWASM_Suspension, the boundary
+ * activation is left, and this function returns ::GLWASM_ERR_SUSPENDED with
+ * `*out_suspension` set. The calling engine's stack is then as it was before
+ * the call, so it may run its own code, pause, or move to another thread;
+ * the store is free for other invocations, which may themselves suspend.
+ * Wasm frames hold no reference into another engine's heap, so a suspension
+ * needs no roots. ::glwasm_suspension_resume continues it: the resume callback
+ * of the suspending binding is called with the same call and supplies the
+ * callback's results.
+ *
+ * A poll inside the export behaves as for ::glwasm_runtime_invoke_nested_results.
+ *
+ * @return ::GLWASM_OK; ::GLWASM_ERR_SUSPENDED with `*out_suspension` set; or a
+ *   failure as ::glwasm_runtime_invoke_nested_results reports it.
+ *   ::GLWASM_ERR_INVALID also when the context is not running. A callback that
+ *   returns ::GLWASM_ERR_SUSPENDED outside such an invocation, or from a
+ *   binding without a resume callback, fails the call with ::GLWASM_ERR_INVALID.
+ */
+GLWASM_API GLWASM_Result glwasm_runtime_invoke_suspendable(
+    GLWASM_Runtime *runtime,GRCORE_Context *context,GRCORE_EngineId caller,
+    uintptr_t instance_token,const char *export_name,const uint64_t *arguments,
+    uint32_t argument_count,uint64_t *results,uint32_t *result_count,
+    GLWASM_Suspension **out_suspension);
+
+/**
+ * Continue a suspended invocation in the context it was suspended in, from
+ * inside a run of the calling engine. The frames are put back above a new
+ * boundary activation and the suspending callback's resume callback is
+ * called. `suspension` is consumed whatever the result. Result capacity rules
+ * match ::glwasm_runtime_invoke_results (on ::GLWASM_ERR_LIMIT for capacity,
+ * nothing is consumed). It may suspend again (`*out_next`).
+ *
+ * @return As ::glwasm_runtime_invoke_suspendable. ::GLWASM_ERR_INVALID, with
+ *   nothing consumed, for a NULL argument, another context, a context that is
+ *   not running, or a store that is running or paused in an invocation.
+ */
+GLWASM_API GLWASM_Result glwasm_suspension_resume(
+    GLWASM_Suspension *suspension,GRCORE_Context *context,
+    GRCORE_EngineId caller,uintptr_t instance_token,uint64_t *results,
+    uint32_t *result_count,GLWASM_Suspension **out_next);
+
+/**
+ * Discard a suspended invocation: its frames are dropped and no Wasm code
+ * runs, so no handler of the module observes it. This is how an unwind of the
+ * calling engine ends a suspension (a limit unwind is never a catchable Wasm
+ * exception). The suspension must be discarded before its store is destroyed.
+ */
+GLWASM_API void glwasm_suspension_abandon(GLWASM_Suspension *suspension);
+
+/** The instance whose export a suspension was invoked on. */
+GLWASM_API GLWASM_Runtime * glwasm_suspension_runtime(
+    const GLWASM_Suspension *suspension);
 
 #ifdef __cplusplus
 }

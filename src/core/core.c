@@ -56,6 +56,8 @@ const char * glwasm_result_string(GLWASM_Result result) {
       return "Guest paused";
     case GLWASM_ERR_LINK:
       return "Import link failed";
+    case GLWASM_ERR_SUSPENDED:
+      return "Guest suspended";
     case GLWASM_RESULT_COUNT:
     default:
       return "Unknown error";

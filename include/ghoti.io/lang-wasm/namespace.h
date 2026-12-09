@@ -25,7 +25,10 @@
  * Maps every public name of this library into its version namespace.
  *
  * One list, included from macros.h, so a type rename is in effect before any
- * struct tag that uses the name. See CONVENTIONS.md section 4.
+ * struct tag that uses the name. Each name becomes one carrying the library's
+ * version token (`ghotiio_lang_wasm_0_` for this build), so two major versions
+ * can be linked into one process; `make check-symbols` fails on any exported
+ * symbol without it.
  */
 
 #ifndef GHOTI_IO_GLWASM_NAMESPACE_H

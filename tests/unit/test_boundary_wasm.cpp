@@ -207,7 +207,7 @@ struct TangDispatchFixture {
 
 static const GRCORE_Key tang_fixture_key=GRCORE_KEY_INIT(
     "lang-wasm-story12-test-instance",GRCORE_CARDINALITY_ONE,
-    GRCORE_PHASE_NONE,nullptr,nullptr,nullptr,nullptr,nullptr);
+    GRCORE_PHASE_NONE,nullptr,nullptr,nullptr,nullptr,nullptr, nullptr);
 
 GLWASM_Result handle_table_begin(void *opaque,GLWASM_HostTableView *view) {
   auto *table=static_cast<TangDispatchFixture::HandleTable *>(opaque);

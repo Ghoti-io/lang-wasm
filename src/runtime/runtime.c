@@ -110,7 +110,7 @@ static void debug_registry_destroy(GRCORE_Context *context, void *value) {
 }
 static const GRCORE_Key debug_registry_key=GRCORE_KEY_INIT(
     "lang-wasm debug names",GRCORE_CARDINALITY_ONE,GRCORE_PHASE_YIELD,
-    debug_registry_destroy,NULL,NULL,NULL,NULL);
+    debug_registry_destroy,NULL,NULL,NULL,NULL, NULL);
 
 static char *copy_debug_name(const GCU_Allocator *allocator,
     const GLWASM_Name *name) {
@@ -2848,7 +2848,7 @@ static void trap_poll(GRCORE_Context *context, void *value, GRCORE_PollCall *cal
   }
 }
 static const GRCORE_Key trap_key=GRCORE_KEY_INIT("wasm-trap",
-  GRCORE_CARDINALITY_ONE,GRCORE_PHASE_DECIDE,NULL,trap_poll,NULL,NULL,NULL);
+  GRCORE_CARDINALITY_ONE,GRCORE_PHASE_DECIDE,NULL,trap_poll,NULL,NULL,NULL, NULL);
 
 static ExceptionValue *find_exception(GLWASM_Runtime *runtime,
     uint64_t reference) {

@@ -140,7 +140,7 @@ void corpus_stress_poll(GRCORE_Context *context, void *value,
 
 static const GRCORE_Key corpus_stress_key = GRCORE_KEY_INIT(
     "wasm-real-corpus-stress", GRCORE_CARDINALITY_ONE,
-    GRCORE_PHASE_YIELD, nullptr, corpus_stress_poll, nullptr, nullptr, nullptr);
+    GRCORE_PHASE_YIELD, nullptr, corpus_stress_poll, nullptr, nullptr, nullptr, nullptr);
 
 using ModulePtr = std::unique_ptr<GLWASM_Module, ModuleDeleter>;
 using RuntimePtr = std::unique_ptr<GLWASM_Runtime, RuntimeDeleter>;

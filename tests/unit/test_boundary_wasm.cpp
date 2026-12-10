@@ -11,6 +11,7 @@
 #include <ghoti.io/runtime-core/a/unwind.h>
 #include <ghoti.io/runtime-core/b/request.h>
 #include <ghoti.io/runtime-core/b/context.h>
+#include <ghoti.io/runtime-core/b/handles.h>
 #include <ghoti.io/runtime-core/b/key.h>
 #include <ghoti.io/runtime-core/b/request.h>
 #include <ghoti.io/runtime-jit/backend.h>
@@ -1542,4 +1543,46 @@ TEST(WasmExportType, AnExportsFunctionTypeIsReadAsHostValueTypes) {
   EXPECT_EQ(glwasm_module_export_function_type(m,"op",2,params,nullptr,
       results,&nr),GLWASM_ERR_INVALID);
   glwasm_module_destroy(m);
+}
+
+TEST(WasmBoundary, AStoreCreatedInAGroupJoinsItAndLeavesItAlive) {
+  // The store's context is a context of the host's group, so it shares the
+  // group's handle table; destroying the store leaves the group to its owner.
+  GLWASM_Store *refused = reinterpret_cast<GLWASM_Store *>(1);
+  EXPECT_EQ(glwasm_store_create_in_group(nullptr, nullptr, &refused),
+      GLWASM_ERR_INVALID);
+  EXPECT_EQ(refused, nullptr);
+  GRCORE_Group *group = nullptr;
+  ASSERT_EQ(grcore_group_create(nullptr, nullptr, &group), GRCORE_OK);
+  GLWASM_Store *store = nullptr;
+  ASSERT_EQ(glwasm_store_create_in_group(nullptr, group, &store), GLWASM_OK);
+  GRCORE_Context *context = glwasm_store_context(store);
+  ASSERT_NE(context, nullptr);
+  EXPECT_EQ(grcore_context_group(context), group);
+  GRCORE_HandleHolder holder = GRCORE_HANDLE_HOLDER_INIT;
+  EXPECT_EQ(grcore_handles_enroll(grcore_group_handles(group), context,
+      &holder), GRCORE_OK);
+  static const uint8_t source[] =
+      "(module (func (export \"seven\") (result i32) (i32.const 7)))";
+  GLWASM_Module *m = nullptr;
+  ASSERT_EQ(glwasm_wat_module_parse(source, sizeof(source) - 1, nullptr,
+      nullptr, nullptr, &m), GLWASM_OK);
+  GLWASM_InstantiateError error{};
+  GLWASM_Runtime *instance = nullptr;
+  ASSERT_EQ(glwasm_store_instantiate(store, m, nullptr, 0, 1, &error,
+      &instance), GLWASM_OK);
+  uint64_t value = 0;
+  EXPECT_EQ(glwasm_runtime_invoke_export(instance, "seven", nullptr, 0,
+      &value), GLWASM_OK);
+  EXPECT_EQ(value, 7u);
+  glwasm_store_destroy(store);
+  glwasm_module_destroy(m);
+  EXPECT_FALSE(grcore_handles_holder_alive(grcore_group_handles(group),
+      holder));
+  // The group is still the host's: it takes another context and is
+  // destroyed once, by its owner.
+  GRCORE_Context *other = nullptr;
+  EXPECT_EQ(grcore_context_create(group, nullptr, &other), GRCORE_OK);
+  EXPECT_EQ(grcore_context_destroy(other), GRCORE_OK);
+  EXPECT_EQ(grcore_group_destroy(group), GRCORE_OK);
 }

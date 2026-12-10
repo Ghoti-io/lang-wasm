@@ -566,7 +566,7 @@ struct GLWASM_Store {
   const GCU_Allocator *alloc;  /* bookkeeping */
   const GCU_Allocator *guest_alloc; /* the context's budgeted allocator */
   GLWASM_Policy policy;
-  GRCORE_Group *group; GRCORE_Options *options;
+  GRCORE_Group *group; bool owns_group; GRCORE_Options *options;
   GRCORE_Context *context; GRCORE_EngineId engine;
   Run run;
   StoreFunc **funcs; uint32_t nfuncs, cfuncs;
@@ -4238,17 +4238,20 @@ static void instance_free(GLWASM_Runtime *r) {
   glwasm_module_destroy(module);
 }
 
-GLWASM_Result glwasm_store_create(const GLWASM_Policy *policy,
-    GLWASM_Store **out_store) {
-  if (!out_store) return GLWASM_ERR_INVALID;
-  *out_store = NULL;
+static GLWASM_Result store_create(const GLWASM_Policy *policy,
+    GRCORE_Group *group, GLWASM_Store **out_store) {
   const GCU_Allocator *alloc = gcu_allocator_default();
   GLWASM_Store *store = gcu_allocator_calloc(alloc, 1, sizeof(*store));
   if (!store) return GLWASM_ERR_OOM;
   store->alloc = alloc;
   if (policy) store->policy = *policy;
   else glwasm_policy_preset(GLWASM_POLICY_UNTRUSTED, &store->policy);
-  GRCORE_Result core = grcore_group_create(NULL, NULL, &store->group);
+  GRCORE_Result core = GRCORE_OK;
+  if (group) store->group = group;
+  else {
+    core = grcore_group_create(NULL, NULL, &store->group);
+    store->owns_group = core == GRCORE_OK;
+  }
   if (core == GRCORE_OK) core = grcore_options_create(NULL, &store->options);
   if (core == GRCORE_OK)
     core = grcore_options_set_fuel(store->options, store->policy.default_fuel);
@@ -4284,6 +4287,21 @@ GLWASM_Result glwasm_store_create(const GLWASM_Policy *policy,
   return GLWASM_OK;
 }
 
+GLWASM_Result glwasm_store_create(const GLWASM_Policy *policy,
+    GLWASM_Store **out_store) {
+  if (!out_store) return GLWASM_ERR_INVALID;
+  *out_store = NULL;
+  return store_create(policy, NULL, out_store);
+}
+
+GLWASM_Result glwasm_store_create_in_group(const GLWASM_Policy *policy,
+    GRCORE_Group *group, GLWASM_Store **out_store) {
+  if (!out_store) return GLWASM_ERR_INVALID;
+  *out_store = NULL;
+  if (!group) return GLWASM_ERR_INVALID;
+  return store_create(policy, group, out_store);
+}
+
 void glwasm_store_destroy(GLWASM_Store *store) {
   if (!store) return;
   free_exceptions(store);
@@ -4300,7 +4318,7 @@ void glwasm_store_destroy(GLWASM_Store *store) {
   for (uint32_t i = 0; i < store->ntags; i++)
     free_store_tag(store, store->tags[i]);
   if (store->context) grcore_context_destroy(store->context);
-  if (store->group) grcore_group_destroy(store->group);
+  if (store->group && store->owns_group) grcore_group_destroy(store->group);
   if (store->options) grcore_options_destroy(store->options);
   gcu_allocator_free(store->alloc, store->instances);
   gcu_allocator_free(store->alloc, store->funcs);

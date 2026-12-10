@@ -104,6 +104,7 @@
 #define glwasm_runtime_invoke_export GHOTIIO_LANG_WASM(glwasm_runtime_invoke_export)
 #define glwasm_runtime_invoke_export_results GHOTIIO_LANG_WASM(glwasm_runtime_invoke_export_results)
 #define glwasm_store_create GHOTIIO_LANG_WASM(glwasm_store_create)
+#define glwasm_store_create_in_group GHOTIIO_LANG_WASM(glwasm_store_create_in_group)
 #define glwasm_store_destroy GHOTIIO_LANG_WASM(glwasm_store_destroy)
 #define glwasm_store_context GHOTIIO_LANG_WASM(glwasm_store_context)
 #define glwasm_store_set_fuel GHOTIIO_LANG_WASM(glwasm_store_set_fuel)

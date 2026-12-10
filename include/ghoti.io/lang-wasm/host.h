@@ -301,6 +301,23 @@ typedef struct GLWASM_InstantiateError {
 GLWASM_API GLWASM_Result glwasm_store_create(const GLWASM_Policy *policy,
     GLWASM_Store **out_store);
 
+/**
+ * Create an empty store whose context joins `group`, which the caller owns,
+ * instead of a group of its own; otherwise as ::glwasm_store_create.
+ *
+ * Contexts of one group share its cross-heap handle table (runtime-core
+ * `b/handles.h`), so a host can let the store's context hold values of
+ * another context of the group, such as another engine's, while the module
+ * runs with budgets of its own. The store creates its context on the calling
+ * thread, which then owns it. The group is borrowed: the store never destroys
+ * it, and it must outlive the store.
+ *
+ * @return ::GLWASM_OK; ::GLWASM_ERR_INVALID for a NULL `group` or
+ *   `out_store`, or a group that refuses a new context; ::GLWASM_ERR_OOM.
+ */
+GLWASM_API GLWASM_Result glwasm_store_create_in_group(
+    const GLWASM_Policy *policy, GRCORE_Group *group, GLWASM_Store **out_store);
+
 /** Destroy a store, every instance in it, and every object they made. The
  * store must not be running or paused inside a host callback. */
 GLWASM_API void glwasm_store_destroy(GLWASM_Store *store);

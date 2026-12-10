@@ -224,11 +224,16 @@ rules, and why each remains:
   instance, an imported callee of `return_call`, or a call at the native
   stack budget is made by the interpreter, which owns cross-instance frames
   and continues a deep recursion on its own stack.
-- **Externref and typed references** (`ref.null` of those types, and a
-  whole-function refusal, opcode `ffff`, for a signature or local of those
-  types or over 16 parameters or results). Externref tokens may be host-heap
-  handles, so compiling them needs a reference representation in the
-  compiled frame state; that is deferred work, not a decision.
+- **Externref tables and globals.** `table.get`, `table.set`, `table.grow`
+  and `table.fill` on an externref table go through the host provider's
+  rooted view, and an externref global may be a host global whose every read
+  and write asks the host's `validate_token`; both stay with the
+  interpreter. The table operations exit before their effect; a function
+  that reads or writes an externref global is refused whole (the opcode is
+  recorded). Externref values themselves compile: see below.
+- **Typed references and wide signatures** (a whole-function refusal, opcode
+  `ffff`, for a signature or local of a type outside the subset, or over 16
+  parameters or results).
 - **Retirement by exit rate.** A function whose recent entries keep exiting
   is retired to the interpreter. It is allowed only because each exit behind
   it is checked against its own row.
@@ -477,13 +482,22 @@ compiled execution. A pausing callback records its continuation and rebuilds
 the pre-call frame so resume invokes the continuation once. Other callback
 errors rebuild the post-call frame with the error recorded, preventing replay
 of a completed host effect. Stable function-reference tokens can also cross a
-direct host call. Externref and typed-reference signatures keep the exact
-pre-effect interpreter exit.
+direct host call, and so can externref tokens.
 
 The baseline lowerer also treats nullable `funcref` values as stable
 store-address tokens. `ref.null`, `ref.func`, and `ref.is_null` therefore
-stay compiled without exposing moving heap objects to generated code; externref
-and typed references still exit before their instruction. Table and memory
+stay compiled without exposing moving heap objects to generated code.
+
+Externref values compile as opaque 64-bit words, in parameters, locals,
+results, `select`, `ref.null extern`, `ref.is_null`, exception payloads and
+arguments and results of host and Wasm calls. This is the interpreter's own
+representation: it keeps an externref in a raw frame slot that no collector
+reads or rewrites (the engine descriptor declares every slot raw), and the
+boundary contract has a host that moves the object a token names keep the
+token unchanged and validate it on use, never patch it. A register holds the
+token on the same terms as the slot does, so compiled code needs no root
+map for it. A module of Tang types or natives, whose every operation takes
+and returns externref handles, therefore runs compiled. Table and memory
 operations that touch no reference held in compiled code run through
 GC-point helpers that the interpreter's own primitives back: `table.get`,
 `table.set`, `table.grow`, `table.size`, `memory.size`, `data.drop`,
@@ -509,9 +523,9 @@ Generated code calls helpers with the active runtime instance and a global
 index; the shared artifact never captures an instance pointer. Imported
 mutable globals are refreshed from their host slot on every read and written
 back after validation, so compiled and interpreted accesses observe the same
-value. Reference globals whose validity requires a host token callback remain
-on the stable compile-refusal path until the JIT can represent and root those
-references safely.
+value. Externref globals, whose validity may require a host token callback,
+remain on the stable compile-refusal path: the helpers are no-GC calls, and
+the callback belongs at an ordinary interpreter instruction.
 
 The baseline lowerer emits f32/f64 arithmetic, min/max/copysign, unary
 absolute/negate/sqrt/rounding operations, all six comparison families,

@@ -1804,39 +1804,152 @@ TEST(JitCache, WideResultSignatureUsesInterpreterAfterCountedRefusal) {
   glwasm_module_destroy(module);
 }
 
-TEST(JitCache, ExternrefRefusesCompilationWhileExnrefTokenCompiles) {
+namespace {
+/* Returns its externref argument, or a fixed token for null, and counts calls. */
+GLWASM_Result externref_identity(const GLWASM_HostCall *call,
+    uint64_t *result) {
+  ++*static_cast<unsigned *>(call->user);
+  *result = call->arguments[0] ? call->arguments[0] : UINT64_C(0x77);
+  return GLWASM_OK;
+}
+
+struct ExternrefRun {
+  GLWASM_Result status = GLWASM_ERR_INTERNAL;
+  uint64_t results[2] = {};
+  uint32_t count = 0;
+};
+
+ExternrefRun run_externref_export(GLWASM_Runtime *runtime, const char *name,
+    const uint64_t *arguments, uint32_t argument_count) {
+  ExternrefRun run;
+  run.count = 2;
+  run.status = glwasm_runtime_invoke_export_results(runtime, name, arguments,
+      argument_count, run.results, &run.count);
+  return run;
+}
+}  // namespace
+
+/* An externref is an opaque host token, kept by the interpreter in a raw
+ * slot; compiled code holds it in a register on the same terms. Each export
+ * runs required-compiled and interpreted, and the two agree word for word.
+ * Only the externref global stays a whole-function refusal. */
+TEST(JitCache, ExternrefValuesCompileAsOpaqueTokens) {
   static const uint8_t source[] = "(module"
-      " (func (export \"external_ref\") (param externref) (result i32)"
-      "   (i32.const 31))"
+      " (import \"host\" \"id\" (func $id (param externref) (result externref)))"
+      " (tag $carry (param externref))"
+      " (global $g (mut externref) (ref.null extern))"
+      " (func (export \"flow\") (param externref externref i32)"
+      "   (result externref i32) (local $l externref)"
+      "   (local.set $l (call $id (local.get 0)))"
+      "   (select (result externref) (local.get $l) (local.get 1)"
+      "     (local.get 2))"
+      "   (ref.is_null (local.get 1)))"
+      " (func (export \"nulls\") (result externref i32)"
+      "   (ref.null extern) (ref.is_null (ref.null extern)))"
+      " (func $pass (param externref) (result externref) (local.get 0))"
+      " (func (export \"nested\") (param externref) (result externref)"
+      "   (call $pass (call $id (local.get 0))))"
+      " (func (export \"carry\") (param externref) (result externref)"
+      "   (block $h (result externref)"
+      "     (try_table (catch $carry $h) (throw $carry (local.get 0)))"
+      "     (ref.null extern)))"
+      " (func (export \"global\") (param externref) (result externref)"
+      "   (global.set $g (local.get 0)) (global.get $g))"
       " (func (export \"exception_ref\") (param exnref) (result i32)"
       "   (i32.const 32)))";
   GLWASM_Module *module = nullptr;
   ASSERT_EQ(glwasm_wat_module_parse(source, sizeof(source) - 1, nullptr,
       nullptr, nullptr, &module), GLWASM_OK);
-  GLWASM_Runtime *runtime = nullptr;
-  ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
-      GLWASM_TEST_JIT_AUTO), GLWASM_OK);
+  static const GLWASM_HostValueType externref[] = {GLWASM_HOST_EXTERNREF};
+  unsigned calls[2] = {};
+  GLWASM_Runtime *runtimes[2] = {};
+  for (int tier = 0; tier < 2; ++tier) {
+    GLWASM_HostImport import{};
+    import.module = "host"; import.field = "id";
+    import.function = externref_identity; import.user = &calls[tier];
+    import.parameters = externref; import.parameter_count = 1;
+    import.results = externref; import.result_count = 1;
+    ASSERT_EQ(glwasm_runtime_create_with_imports(module, &import, 1, 0,
+        nullptr, &runtimes[tier]), GLWASM_OK);
+  }
+  GLWASM_Runtime *interpreted = runtimes[0], *compiled = runtimes[1];
+  ASSERT_EQ(glwasm_runtime_test_set_jit_mode(interpreted,
+      GLWASM_TEST_JIT_INTERPRETER), GLWASM_OK);
+  ASSERT_EQ(glwasm_runtime_test_set_jit_mode(compiled,
+      GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
+
+  struct Case { const char *name; uint64_t arguments[3]; uint32_t count;
+      uint64_t expected[2]; uint32_t expected_count; };
+  const uint64_t token = UINT64_C(0x8000000500000003);
+  const Case cases[] = {
+      {"flow", {token, 0x41, 1}, 3, {token, 0}, 2},
+      {"flow", {0, 0, 0}, 3, {0, 1}, 2},
+      {"flow", {0, 0, 1}, 3, {0x77, 1}, 2},
+      {"nulls", {}, 0, {0, 1}, 2},
+      {"nested", {token}, 1, {token}, 1},
+      {"nested", {0}, 1, {0x77}, 1},
+      {"carry", {token}, 1, {token}, 1},
+      {"global", {token}, 1, {token}, 1},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.name);
+    ExternrefRun a = run_externref_export(interpreted, c.name, c.arguments,
+        c.count);
+    ExternrefRun b = run_externref_export(compiled, c.name, c.arguments,
+        c.count);
+    ASSERT_EQ(a.status, GLWASM_OK);
+    ASSERT_EQ(b.status, std::string(c.name) == "global"
+        ? GLWASM_ERR_UNSUPPORTED : GLWASM_OK);
+    ASSERT_EQ(a.count, c.expected_count);
+    for (uint32_t i = 0; i < a.count; ++i) EXPECT_EQ(a.results[i], c.expected[i]);
+    if (b.status != GLWASM_OK) continue;
+    ASSERT_EQ(b.count, a.count);
+    for (uint32_t i = 0; i < b.count; ++i) EXPECT_EQ(b.results[i], a.results[i]);
+  }
+  EXPECT_EQ(calls[0], calls[1]);
+  EXPECT_EQ(calls[1], 5u);
+
+  const char *compiled_exports[] = {"flow", "nulls", "nested", "carry"};
+  for (const char *name : compiled_exports) {
+    SCOPED_TRACE(name);
+    uint32_t function = UINT32_MAX;
+    for (uint32_t e = 0; e < module->nexports; ++e)
+      if (module->exports[e].name.length == strlen(name) &&
+          !memcmp(module->exports[e].name.bytes, name, strlen(name)))
+        function = module->exports[e].index;
+    ASSERT_NE(function, UINT32_MAX);
+    GLWASM_JitCacheStats stats{};
+    ASSERT_EQ(glwasm_runtime_test_jit_stats(compiled, function, &stats),
+        GLWASM_OK);
+    EXPECT_EQ(stats.signature_refusal_count, 0u);
+    EXPECT_GE(stats.compiled_entries, 1u);
+    EXPECT_EQ(stats.guest_visible_exits, 0u);
+  }
+  /* The callee $pass (function 3, after the import) compiles too. */
+  GLWASM_JitCacheStats pass{};
+  ASSERT_EQ(glwasm_runtime_test_jit_stats(compiled, 3, &pass), GLWASM_OK);
+  EXPECT_EQ(pass.signature_refusal_count, 0u);
+  EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(compiled, 0xd0), 0u);
+
+  /* The externref global is refused whole, at its global.set. */
+  GLWASM_JitCacheStats global{};
+  ASSERT_EQ(glwasm_runtime_test_jit_stats(compiled, 6, &global), GLWASM_OK);
+  EXPECT_EQ(global.compiled_entries, 0u);
+  EXPECT_EQ(global.last_refused_opcode, 0x24u);
+
   const uint64_t null_reference[] = {0};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "external_ref",
-      null_reference, 1, &result), GLWASM_OK);
-  EXPECT_EQ(result, 31u);
-  ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
-      GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "exception_ref",
+  ASSERT_EQ(glwasm_runtime_invoke_export(compiled, "exception_ref",
       null_reference, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 32u);
-  GLWASM_JitCacheStats external{}, exception{};
-  ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &external), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 1, &exception), GLWASM_OK);
-  EXPECT_EQ(external.signature_refusal_count, 1u);
-  EXPECT_EQ(external.compiled_entries, 0u);
+  GLWASM_JitCacheStats exception{};
+  ASSERT_EQ(glwasm_runtime_test_jit_stats(compiled, 7, &exception), GLWASM_OK);
   EXPECT_EQ(exception.signature_refusal_count, 0u);
   EXPECT_EQ(exception.compiled_entries, 1u);
   EXPECT_EQ(exception.exit_counts[GLWASM_JIT_EXIT_RETURN], 1u);
   EXPECT_EQ(exception.guest_visible_exits, 0u);
-  glwasm_runtime_destroy(runtime);
+  glwasm_runtime_destroy(interpreted);
+  glwasm_runtime_destroy(compiled);
   glwasm_module_destroy(module);
 }
 
@@ -2039,9 +2152,10 @@ TEST(JitCache, RequiredTierCompilesMemoryAndTableSegmentOperations) {
 
 TEST(JitCache, RequiredTierNestedCalleeDeoptResumesBeforeUnsupportedEffect) {
   static const uint8_t source[] = "(module"
+      " (table $xr 1 externref)"
       " (func $callee (param i32) (result i32)"
       " (f32.div (f32.convert_i32_s (local.get 0)) (f32.const 2))"
-      " (ref.null extern) (drop)"
+      " (drop (table.get $xr (i32.const 0)))"
       " (i32.trunc_f32_s))"
       " (func (param i32) (result i32)"
       " (local.get 0) (call $callee))"
@@ -2057,8 +2171,8 @@ TEST(JitCache, RequiredTierNestedCalleeDeoptResumesBeforeUnsupportedEffect) {
   uint64_t result = 0;
   ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 21u);
-  /* Externref values are not compiled, so ref.null extern always exits. */
-  EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0xd0), 1u);
+  /* An externref table's table.get always exits, before its effect. */
+  EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0x25), 1u);
   GLWASM_JitCacheStats callee{}, caller{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &callee), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 1, &caller), GLWASM_OK);
@@ -2074,10 +2188,11 @@ TEST(JitCache, RequiredTierNestedCalleeDeoptResumesBeforeUnsupportedEffect) {
 
 TEST(JitCache, RecursiveNamedExitIsAttributedOnlyToExecutingFrame) {
   static const uint8_t source[] = "(module"
+      " (table $xr 1 externref)"
       " (func $recur (param i32) (result i32)"
       "  (local.get 0) (i32.eqz)"
       "  (if"
-      "   (then (ref.null extern) (drop))"
+      "   (then (drop (table.get $xr (i32.const 0))))"
       "   (else (local.get 0) (i32.const 1) (i32.sub) (call $recur) (drop)))"
       "  (i32.const 7))"
       ")";
@@ -2095,7 +2210,7 @@ TEST(JitCache, RecursiveNamedExitIsAttributedOnlyToExecutingFrame) {
   EXPECT_EQ(result, 7u);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0xd0), 1u);
+  EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0x25), 1u);
   EXPECT_EQ(stats.exit_counts[GLWASM_JIT_EXIT_NAMED_UNSUPPORTED], 1u);
   EXPECT_GE(stats.exit_counts[GLWASM_JIT_EXIT_GUARD_DEOPT], 1u);
   EXPECT_GT(stats.compiled_entries, 1u);
@@ -2681,7 +2796,7 @@ TEST(JitCache, RequiredTierRunsLoopBackedgesWithExactFrameControlState) {
 }
 
 TEST(JitCache, MutableLocalKeepsEarlierStackCopyAcrossLoopAndDeopt) {
-  static const uint8_t source[] = "(module"
+  static const uint8_t source[] = "(module (table $xr 1 externref)"
       " (func (param $n i32) (result i32)"
       "  (local $x i32) (local $i i32)"
       "  (local.set $x (i32.const 3))"
@@ -2691,7 +2806,7 @@ TEST(JitCache, MutableLocalKeepsEarlierStackCopyAcrossLoopAndDeopt) {
       "   (local.set $x (i32.add (local.get $x) (i32.const 2)))"
       "   (local.set $i (i32.add (local.get $i) (i32.const 1)))"
       "   (br $again)))"
-      "  (ref.null extern) (drop)"
+      "  (drop (table.get $xr (i32.const 0)))"
       "  (i32.add (local.get $x))))";
   GLWASM_Module *module = nullptr;
   ASSERT_EQ(glwasm_wat_module_parse(source, sizeof(source) - 1, nullptr,
@@ -2711,9 +2826,9 @@ TEST(JitCache, MutableLocalKeepsEarlierStackCopyAcrossLoopAndDeopt) {
   ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, iterations, 1, &actual),
       GLWASM_OK);
   EXPECT_EQ(actual, expected);
-  /* ref.null extern exits after the local changed. Rebuilding requires both
+  /* table.get exits after the local changed. Rebuilding requires both
    * its current value (11) and the older operand copy (3). */
-  EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0xd0), 1u);
+  EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0x25), 1u);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
   EXPECT_EQ(stats.compiled_entries, 1u);
@@ -3005,18 +3120,19 @@ TEST(JitCache, NoMaximumMemoryDeclarationHonorsRuntimeResourceCap) {
 
 TEST(JitCache, DeoptPreservesExactFloatingPointPayloadBits) {
   // Types: (f32) -> f32 and (f64) -> f64. Each wrapper keeps its float below
-  // a ref.null extern, which compiled code leaves through a named exit, so
-  // reconstruction must preserve that raw value.
+  // a table.get of an externref table, which compiled code leaves through a
+  // named exit, so reconstruction must preserve that raw value.
   static const uint8_t wasm[] = {
       0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,
       0x01,0x0b,0x02,
         0x60,0x01,0x7d,0x01,0x7d,
         0x60,0x01,0x7c,0x01,0x7c,
       0x03,0x03,0x02,0x00,0x01,
+      0x04,0x04,0x01,0x6f,0x00,0x01,
       0x05,0x04,0x01,0x01,0x01,0x01,
       0x0a,0x15,0x02,
-        0x09,0x00,0x20,0x00,0x01,0x01,0xd0,0x6f,0x1a,0x0b,
-        0x09,0x00,0x20,0x00,0x01,0x01,0xd0,0x6f,0x1a,0x0b,
+        0x09,0x00,0x20,0x00,0x41,0x00,0x25,0x00,0x1a,0x0b,
+        0x09,0x00,0x20,0x00,0x41,0x00,0x25,0x00,0x1a,0x0b,
   };
   GLWASM_Module *module = nullptr;
   ASSERT_EQ(glwasm_module_decode(wasm, sizeof(wasm), nullptr, nullptr, nullptr,
@@ -3054,7 +3170,7 @@ TEST(JitCache, DeoptPreservesExactFloatingPointPayloadBits) {
     EXPECT_EQ(stats.compiled_entries, 1u);
     EXPECT_EQ(stats.exit_counts[GLWASM_JIT_EXIT_NAMED_UNSUPPORTED], 1u);
   }
-  EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0xd0), 2u);
+  EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0x25), 2u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
 }
@@ -3216,8 +3332,10 @@ TEST(JitCache, RequiredTierMemoryGrowReturnsOldPagesWithoutReplay) {
 }
 
 TEST(JitCache, RequiredTierReportsUnsupportedValueSignature) {
+  /* Seventeen parameters: over the 16 the callable IR takes. */
   static const uint8_t source[] = "(module"
-      " (func (param externref) (result i32) (i32.const 1))"
+      " (func (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32"
+      "   i32 i32 i32) (result i32) (i32.const 1))"
       ")";
   GLWASM_Module *module = nullptr;
   ASSERT_EQ(glwasm_wat_module_parse(source, sizeof(source) - 1, nullptr,
@@ -3227,8 +3345,8 @@ TEST(JitCache, RequiredTierReportsUnsupportedValueSignature) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  const uint64_t argument[] = {0};
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, argument, 1, &result),
+  const uint64_t argument[17] = {};
+  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, argument, 17, &result),
       GLWASM_ERR_UNSUPPORTED);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -3482,10 +3600,10 @@ TEST(JitCache, RetiredNestedTargetsDeoptDirectAndIndirectCallersSafely) {
 TEST(JitCache, NestedAndTailCallsDriveTheGuestVisibleRetirementWindow) {
   static const uint8_t source[] = "(module"
       " (global $g i32 (i32.const 1))"
-      " (memory 1)"
+      " (memory 1) (table $xr 1 externref)"
       " (func $callee (param i32) (result i32)"
       "   (local.get 0)"
-      "   (if (then (ref.null extern) (drop)))"
+      "   (if (then (drop (table.get $xr (i32.const 0)))))"
       "   (i32.const 42))"
       " (func (export \"run\") (param i32) (result i32)"
       "   (local.get 0) (call $callee))"

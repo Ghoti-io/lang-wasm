@@ -49,14 +49,30 @@ static int wasm_jit_type(GLWASM_ValType type, GRJIT_Type *out) {
   else if (type.kind == GLWASM_VK_F32) *out = GRJIT_TYPE_F32;
   else if (type.kind == GLWASM_VK_F64) *out = GRJIT_TYPE_F64;
   /* Function and exception references are stable module/instance tokens,
-   * retained by their owning table or exception list. Externref and typed
-   * heap references still require a separate GC-root representation. */
+   * retained by their owning table or exception list. An externref is an
+   * opaque host token: the interpreter keeps it in a raw frame slot that no
+   * collector reads or rewrites, and a host that moves what a token names
+   * keeps the token itself unchanged (it validates tokens, it does not
+   * patch them), so a register holds it on the same terms. Typed heap
+   * references are outside the subset. */
   else if (type.kind == GLWASM_VK_REF &&
       (type.heap == GLWASM_HT_FUNC || type.heap == GLWASM_HT_NOFUNC ||
-       type.heap == GLWASM_HT_EXN || type.heap == GLWASM_HT_NOEXN))
+       type.heap == GLWASM_HT_EXN || type.heap == GLWASM_HT_NOEXN ||
+       type.heap == GLWASM_HT_EXTERN || type.heap == GLWASM_HT_NOEXTERN))
     *out = GRJIT_TYPE_I64;
   else return 0;
   return 1;
+}
+
+/* A global's value type. An externref global may be a host global whose
+ * every read and write asks the host's validate_token callback; compiled
+ * code reaches globals through no-GC helpers, so such a global stays with
+ * the interpreter, which makes that call at an ordinary instruction. */
+static int wasm_jit_global_type(GLWASM_ValType type, GRJIT_Type *out) {
+  if (type.kind == GLWASM_VK_REF &&
+      (type.heap == GLWASM_HT_EXTERN || type.heap == GLWASM_HT_NOEXTERN))
+    return 0;
+  return wasm_jit_type(type, out);
 }
 
 static int wasm_jit_same_type(GLWASM_ValType a, GLWASM_ValType b) {
@@ -775,7 +791,8 @@ GLWASM_Result glwasm_jit_lower_function(GLWASM_Module *module,
         if (instruction.a >= module->nglobals) {
           result = GLWASM_ERR_INTERNAL; if (failure_site) *failure_site = __LINE__; goto done;
         }
-        if (!wasm_jit_type(module->globals[instruction.a].type, &type)) {
+        if (!wasm_jit_global_type(module->globals[instruction.a].type,
+                &type)) {
           result = GLWASM_ERR_UNSUPPORTED;
           if (unsupported_opcode) *unsupported_opcode = instruction.op;
           if (failure_site) *failure_site = __LINE__;
@@ -838,7 +855,8 @@ GLWASM_Result glwasm_jit_lower_function(GLWASM_Module *module,
           result = GLWASM_ERR_INTERNAL; if (failure_site) *failure_site = __LINE__; goto done;
         }
         if (!module->globals[instruction.a].mut ||
-            !wasm_jit_type(module->globals[instruction.a].type, &type)) {
+            !wasm_jit_global_type(module->globals[instruction.a].type,
+                &type)) {
           result = GLWASM_ERR_UNSUPPORTED;
           if (unsupported_opcode) *unsupported_opcode = instruction.op;
           if (failure_site) *failure_site = __LINE__;
@@ -1180,14 +1198,11 @@ GLWASM_Result glwasm_jit_lower_function(GLWASM_Module *module,
       }
       case 0x41: case 0x42: case 0x43: case 0x44:
       case 0xd0: case 0xd2: {
-        /* Function and exception references use stable owning tokens. */
+        /* A null of any reference type the subset holds is token 0. */
         if (instruction.op == 0xd0 &&
             (instruction.a >= function->nv ||
-             function->vpool[instruction.a].kind != GLWASM_VK_REF ||
-             (function->vpool[instruction.a].heap != GLWASM_HT_FUNC &&
-              function->vpool[instruction.a].heap != GLWASM_HT_NOFUNC &&
-              function->vpool[instruction.a].heap != GLWASM_HT_EXN &&
-              function->vpool[instruction.a].heap != GLWASM_HT_NOEXN))) {
+             !wasm_jit_type(function->vpool[instruction.a],
+                 &(GRJIT_Type){0}))) {
           side_exit = 1; break;
         }
         type = instruction.op == 0x41 ? GRJIT_TYPE_I32

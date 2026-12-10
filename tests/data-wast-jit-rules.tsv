@@ -9,6 +9,11 @@
 exit	10	call to another instance, or at the native stack budget
 exit	11	call_indirect to another instance or the host, or at the native stack budget
 exit	12	return_call to an imported function
-exit	d0	ref.null of externref or a typed reference
-refusal	ffff	signature or local of externref or a typed reference, or over 16 values
+exit	25	table.get of an externref table (the host provider's rooted view)
+exit	26	table.set of an externref table
+exit	fc0f	table.grow of an externref table
+exit	fc11	table.fill of an externref table
+refusal	23	global.get of an externref global (a host global's validate_token)
+refusal	24	global.set of an externref global
+refusal	ffff	signature or local of a typed reference, or over 16 values
 retirement	-	retired by exit rate after named exits

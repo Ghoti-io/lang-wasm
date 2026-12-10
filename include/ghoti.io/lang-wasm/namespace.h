@@ -156,6 +156,7 @@
 #define glwasm_jit_cache_opcode_refusal_count GHOTIIO_LANG_WASM(glwasm_jit_cache_opcode_refusal_count)
 #define glwasm_jit_artifact_create GHOTIIO_LANG_WASM(glwasm_jit_artifact_create)
 #define glwasm_jit_artifact_code GHOTIIO_LANG_WASM(glwasm_jit_artifact_code)
+#define glwasm_jit_artifact_max_deopt_cells GHOTIIO_LANG_WASM(glwasm_jit_artifact_max_deopt_cells)
 #define glwasm_jit_lower_function GHOTIIO_LANG_WASM(glwasm_jit_lower_function)
 
 /// @endcond

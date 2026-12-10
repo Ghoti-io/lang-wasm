@@ -17,6 +17,7 @@
  */
 
 #include <ghoti.io/lang-wasm/macros.h>
+#include <ghoti.io/runtime-core/a/deopt.h>
 
 #include "artifact_internal.h"
 
@@ -26,7 +27,23 @@ typedef struct GLWASM_JitArtifact {
   GRJIT_Code *jit_code;
   GRCORE_CodePages *pages;
   const GRCORE_Allocator *allocator;
+  /* The most cells any one site's deopt rebuild converts. The code's
+   * metadata never changes once it is built, so this is counted once here
+   * rather than at every compiled entry. SIZE_MAX when there is no
+   * metadata. */
+  size_t max_deopt_cells;
 } GLWASM_JitArtifact;
+
+static size_t count_max_deopt_cells(const GRJIT_Code *code) {
+  const GRCORE_CodeMeta *meta = grjit_code_meta(code);
+  if (!meta) return SIZE_MAX;
+  size_t maximum = 0;
+  for (size_t i = 0; i < meta->site_count; ++i) {
+    size_t cells = grcore_deopt_converting_count(&meta->sites[i]);
+    if (cells > maximum) maximum = cells;
+  }
+  return maximum;
+}
 
 static void jit_artifact_release(void *payload) {
   GLWASM_JitArtifact *artifact = payload;
@@ -52,6 +69,7 @@ GLWASM_Result glwasm_jit_artifact_create(GRJIT_Code *jit_code,
   artifact->jit_code = jit_code;
   artifact->pages = grcore_code_pages_retain(pages);
   artifact->allocator = allocator;
+  artifact->max_deopt_cells = count_max_deopt_cells(jit_code);
   GRCORE_Result result = grcore_code_create(NULL, artifact,
       jit_artifact_release, out_code);
   if (result == GRCORE_OK) return GLWASM_OK;
@@ -66,4 +84,10 @@ GRJIT_Code *glwasm_jit_artifact_code(GRCORE_Code *handle) {
   GLWASM_JitArtifact *artifact = handle == NULL
       ? NULL : grcore_code_payload(handle);
   return artifact == NULL ? NULL : artifact->jit_code;
+}
+
+size_t glwasm_jit_artifact_max_deopt_cells(GRCORE_Code *handle) {
+  GLWASM_JitArtifact *artifact = handle == NULL
+      ? NULL : grcore_code_payload(handle);
+  return artifact == NULL ? SIZE_MAX : artifact->max_deopt_cells;
 }

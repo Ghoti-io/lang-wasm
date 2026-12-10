@@ -34,6 +34,9 @@ extern "C" {
 GLWASM_Result glwasm_jit_artifact_create(GRJIT_Code *jit_code,
     GRCORE_CodePages *pages, GRCORE_Code **out_code);
 GRJIT_Code *glwasm_jit_artifact_code(GRCORE_Code *handle);
+/* The most cells one deopt rebuild of this code converts, counted when the
+ * artifact was made; SIZE_MAX for NULL or code with no metadata. */
+size_t glwasm_jit_artifact_max_deopt_cells(GRCORE_Code *handle);
 
 #ifdef __cplusplus
 }

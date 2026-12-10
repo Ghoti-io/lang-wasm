@@ -704,16 +704,6 @@ static GLWASM_Result register_jit_runtime(GLWASM_Runtime *runtime,
 /* A rebuild needs one rooted conversion cell for every converting location
  * among all of this function's deopt sites. Reserve the maximum before the
  * compiled frame runs; nested calls extend it before entering their callee. */
-static size_t jit_code_max_deopt_cells(const GRJIT_Code *code) {
-  const GRCORE_CodeMeta *meta = code ? grjit_code_meta(code) : NULL;
-  if (!meta) return SIZE_MAX;
-  size_t maximum = 0;
-  for (size_t i = 0; i < meta->site_count; ++i) {
-    size_t cells = grcore_deopt_converting_count(&meta->sites[i]);
-    if (cells > maximum) maximum = cells;
-  }
-  return maximum;
-}
 
 static GLWASM_Result jit_extend_deopt_reservation(GLWASM_Runtime *runtime,
     GRCORE_Context *context, size_t cells) {
@@ -1024,8 +1014,7 @@ static uint32_t wasm_jit_push(void *opaque_context, void *callee_environment,
   }
   GRCORE_Code *callee_handle = jit_slots[function]
       ? grcore_entry_slot_code(jit_slots[function]) : NULL;
-  size_t deopt_cells = jit_code_max_deopt_cells(callee_handle
-      ? glwasm_jit_artifact_code(callee_handle) : NULL);
+  size_t deopt_cells = glwasm_jit_artifact_max_deopt_cells(callee_handle);
   if (deopt_cells == SIZE_MAX) {
     if (runtime->jit_mode == GLWASM_TEST_JIT_REQUIRE)
       runtime->store->run.error = GLWASM_ERR_INTERNAL;
@@ -1201,8 +1190,8 @@ static uint32_t wasm_jit_tail(void *opaque_context, void *callee_environment,
     return 1u;
   }
   GRCORE_Code *target_handle = grcore_entry_slot_code(jit_slots[target]);
-  size_t target_deopt_cells = jit_code_max_deopt_cells(target_handle
-      ? glwasm_jit_artifact_code(target_handle) : NULL);
+  size_t target_deopt_cells =
+      glwasm_jit_artifact_max_deopt_cells(target_handle);
   if (target_deopt_cells == SIZE_MAX) {
     if (runtime->jit_mode == GLWASM_TEST_JIT_REQUIRE)
       runtime->store->run.error = GLWASM_ERR_INTERNAL;
@@ -1517,7 +1506,7 @@ static GLWASM_Result jit_try_enter(GLWASM_Runtime *runtime,
     return runtime->jit_mode == GLWASM_TEST_JIT_REQUIRE
         ? GLWASM_ERR_OOM : GLWASM_OK;
   }
-  size_t root_deopt_cells = jit_code_max_deopt_cells(code);
+  size_t root_deopt_cells = glwasm_jit_artifact_max_deopt_cells(handle);
   if (root_deopt_cells == SIZE_MAX) {
     grcore_code_release(handle);
     return GLWASM_ERR_INTERNAL;

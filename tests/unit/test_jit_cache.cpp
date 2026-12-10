@@ -10,6 +10,7 @@
 
 #include <ghoti.io/runtime-core/a/code.h>
 #include <ghoti.io/runtime-core/a/code_pages.h>
+#include <ghoti.io/runtime-core/a/deopt.h>
 #include <ghoti.io/runtime-core/a/engine.h>
 #include <ghoti.io/lang-wasm/decode.h>
 #include <ghoti.io/lang-wasm/parse.h>
@@ -17,6 +18,7 @@
 #include <ghoti.io/lang-wasm/host.h>
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -2182,6 +2184,45 @@ TEST(JitCache, RequiredTierNestedCalleeDeoptResumesBeforeUnsupportedEffect) {
   EXPECT_EQ(caller.compiled_entries, 1u);
   EXPECT_EQ(caller.exit_counts[GLWASM_JIT_EXIT_GUARD_DEOPT], 1u);
   EXPECT_EQ(caller.guest_visible_exits, 1u);
+  glwasm_runtime_destroy(runtime);
+  glwasm_module_destroy(module);
+}
+
+/* The artifact counts once, when it is made, the most cells one deopt
+ * rebuild converts; every compiled entry and push reserves that many. The
+ * count must equal one taken afresh over the code's sites, and it must be
+ * nonzero for code whose exit carries live values. */
+TEST(JitCache, ArtifactCountsItsDeoptCellsOnce) {
+  static const uint8_t source[] = "(module"
+      " (table $xr 1 externref)"
+      " (func (param i32) (result i32)"
+      " (f32.div (f32.convert_i32_s (local.get 0)) (f32.const 2))"
+      " (drop (table.get $xr (i32.const 0)))"
+      " (i32.trunc_f32_s)))";
+  GLWASM_Module *module = nullptr;
+  ASSERT_EQ(glwasm_wat_module_parse(source, sizeof(source) - 1, nullptr,
+      nullptr, nullptr, &module), GLWASM_OK);
+  GLWASM_Runtime *runtime = nullptr;
+  ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
+  ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
+      GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
+  const uint64_t argument[] = {42};
+  uint64_t result = 0;
+  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, argument, 1, &result), GLWASM_OK);
+  EXPECT_EQ(result, 21u);
+  GRCORE_Code *handle = GHOTIIO_LANG_WASM(glwasm_jit_cache_retain_code)(
+      module->jit_cache, 0);
+  ASSERT_NE(handle, nullptr);
+  const GRCORE_CodeMeta *meta =
+      grjit_code_meta(glwasm_jit_artifact_code(handle));
+  ASSERT_NE(meta, nullptr);
+  size_t fresh = 0;
+  for (size_t i = 0; i < meta->site_count; ++i)
+    fresh = std::max(fresh, grcore_deopt_converting_count(&meta->sites[i]));
+  EXPECT_GT(fresh, 0u);
+  EXPECT_EQ(glwasm_jit_artifact_max_deopt_cells(handle), fresh);
+  EXPECT_EQ(glwasm_jit_artifact_max_deopt_cells(nullptr), SIZE_MAX);
+  grcore_code_release(handle);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
 }

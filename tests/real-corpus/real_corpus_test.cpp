@@ -618,9 +618,10 @@ void invoke(const std::string &path, bool jit,
   uint64_t value = 0;
   const auto invoke_export = [&](const char *name, const uint64_t *args,
                                  uint32_t nargs, uint64_t *result) {
+    GRCORE_Outcome outcome = GRCORE_OUTCOME_FINISHED;
     const GLWASM_Result invoked = glwasm_runtime_invoke_export(
-        runtime.get(), name, args, nargs, result);
-    if (invoked != GLWASM_OK)
+        runtime.get(), name, args, nargs, result, &outcome);
+    if (invoked != GLWASM_OK || outcome != GRCORE_OUTCOME_FINISHED)
       throw std::runtime_error("workload=" + workload + " export=" + name +
           " stage=invoke failed: " + glwasm_result_string(invoked) +
           runtime_failure_diagnostic(runtime.get(), module.get(),

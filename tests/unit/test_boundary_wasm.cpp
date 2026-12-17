@@ -25,6 +25,7 @@
 #include <ghoti.io/runtime-heap/relocate.h>
 #endif
 #include "runtime/runtime.h"
+#include "step.h"
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -118,7 +119,7 @@ GLWASM_Result initial(const GLWASM_HostCall *call, uint64_t *out) {
   auto *f = static_cast<Fixture *>(call->user);
   ++f->initial_calls;
   GLWASM_Result result = cross_boundary(call, f);
-  if (result == GLWASM_OK) result = GLWASM_ERR_PAUSED;
+  if (result == GLWASM_OK) result = GLWASM_CALLBACK_PAUSE;
   if (out) *out = 42;
   return result;
 }
@@ -318,7 +319,7 @@ GRJIT_NativeResult tang_descriptor_trampoline(void *opaque_context,
   const char *export_name=operation==0?"run":operation==1?"increment":
       operation==2?"read":"compiled_probe";
   state->token=static_cast<uintptr_t>(token);
-  state->nested_result=glwasm_runtime_invoke_nested(state->wasm,context,
+  state->nested_result=step::invoke_nested(state->wasm,context,
       state->tang_engine,state->token,export_name,operation==0?&token:nullptr,
       operation==0?1u:0u,&state->nested_value);
   if(operation==1&&state->nested_result==GLWASM_OK)
@@ -368,11 +369,11 @@ GLWASM_Result nested_boundary_control(const GLWASM_HostCall *call,uint64_t *) {
 GRCORE_Step nested_boundary_driver(GRCORE_Context *,void *opaque) {
   auto *state=static_cast<NestedBoundaryDriver *>(opaque);
   state->result=state->pending?
-      glwasm_runtime_resume_nested(state->wasm,state->context,state->caller,
+      step::resume_nested(state->wasm,state->context,state->caller,
           state->instance,&state->value):
-      glwasm_runtime_invoke_nested(state->wasm,state->context,state->caller,
+      step::invoke_nested(state->wasm,state->context,state->caller,
           state->instance,"run",nullptr,0,&state->value);
-  if(state->result==GLWASM_ERR_PAUSED){state->pending=true;return GRCORE_STEP_PAUSED;}
+  if(state->result==step::kPaused){state->pending=true;return GRCORE_STEP_PAUSED;}
   state->pending=false;
   if(state->result==GLWASM_ERR_LIMIT)return GRCORE_STEP_UNWOUND;
   return state->result==GLWASM_OK?GRCORE_STEP_FINISHED:GRCORE_STEP_UNWOUND;
@@ -402,19 +403,19 @@ TEST(WasmBoundary, RealModuleResumesOnceAndKeepsInstanceAndExceptionIdentity) {
   ASSERT_NE(ra, nullptr);
   ASSERT_NE(rb, nullptr);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(ra, "run", nullptr, 0, &value),
-      GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export(ra, "run", nullptr, 0, &value),
+      step::kPaused);
   EXPECT_EQ(a.initial_calls, 1u);
   int paused = 0;
-  EXPECT_EQ(glwasm_runtime_resume(ra, &value, &paused), GLWASM_OK);
+  EXPECT_EQ(step::resume(ra, &value, &paused), GLWASM_OK);
   EXPECT_EQ(paused, 0);
   EXPECT_EQ(a.initial_calls, 1u);
   EXPECT_EQ(a.resume_calls, 1u);
   EXPECT_EQ(value, 42u);
 
-  EXPECT_EQ(glwasm_runtime_invoke_export(rb, "run", nullptr, 0, &value),
-      GLWASM_ERR_PAUSED);
-  EXPECT_EQ(glwasm_runtime_resume(rb, &value, &paused), GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(rb, "run", nullptr, 0, &value),
+      step::kPaused);
+  EXPECT_EQ(step::resume(rb, &value, &paused), GLWASM_OK);
   EXPECT_NE(a.token, b.token);
   EXPECT_NE(a.exception_id, b.exception_id);
   glwasm_runtime_destroy(ra);
@@ -432,7 +433,7 @@ TEST(WasmBoundary, CallbackFailurePropagatesAsGuestFailure) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(r,GLWASM_TEST_JIT_REQUIRE),
       GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(r, "run", nullptr, 0, &value),
+  EXPECT_EQ(step::invoke_export(r, "run", nullptr, 0, &value),
       GLWASM_ERR_GUEST);
   EXPECT_EQ(fixture.initial_calls, 1u);
   EXPECT_FALSE(fixture.boundary_live);
@@ -444,7 +445,7 @@ TEST(WasmBoundary, CallbackFailurePropagatesAsGuestFailure) {
   EXPECT_EQ(stats.guest_visible_exits, 0u);
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(r,
       GLWASM_TEST_JIT_INTERPRETER),GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke_export(r,"after",nullptr,0,&value),
+  EXPECT_EQ(step::invoke_export(r,"after",nullptr,0,&value),
       GLWASM_OK);
   EXPECT_EQ(value,0u);
   glwasm_runtime_destroy(r);
@@ -469,22 +470,22 @@ TEST(WasmBoundary, NestedInvocationPauseResumesAndLimitUnwindStaysLimit) {
   ASSERT_EQ(grcore_port_post(port,GRCORE_REQUEST_INTERRUPT),GRCORE_OK);
   grcore_port_release(port);
   uint64_t value=0;
-  EXPECT_EQ(glwasm_runtime_invoke_nested(wasm,context,caller,0x1234,"run",
-      nullptr,0,&value),GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_nested(wasm,context,caller,0x1234,"run",
+      nullptr,0,&value),step::kPaused);
   ASSERT_EQ(grcore_context_state(context),GRCORE_CONTEXT_PAUSED);
   const size_t paused_frames=grcore_stack_frame_count(
       grcore_context_stack(context));
   GLWASM_Runtime *other_wasm=nullptr;
   ASSERT_EQ(glwasm_runtime_create(m,&other_wasm),GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke_nested(other_wasm,context,caller,0x1236,
+  EXPECT_EQ(step::invoke_nested(other_wasm,context,caller,0x1236,
       "run",nullptr,0,&value),GLWASM_ERR_INVALID);
   EXPECT_EQ(grcore_context_state(context),GRCORE_CONTEXT_PAUSED);
   EXPECT_EQ(grcore_stack_frame_count(grcore_context_stack(context)),
       paused_frames);
   glwasm_runtime_destroy(other_wasm);
-  EXPECT_EQ(glwasm_runtime_resume_nested(wasm,context,caller,0x9999,&value),
+  EXPECT_EQ(step::resume_nested(wasm,context,caller,0x9999,&value),
       GLWASM_ERR_INVALID);
-  EXPECT_EQ(glwasm_runtime_resume_nested(wasm,context,caller,0x1234,&value),
+  EXPECT_EQ(step::resume_nested(wasm,context,caller,0x1234,&value),
       GLWASM_OK);
   EXPECT_EQ(value,42u);
   ASSERT_EQ(glwasm_runtime_unbind_boundary_context(wasm),GLWASM_OK);
@@ -502,7 +503,7 @@ TEST(WasmBoundary, NestedInvocationPauseResumesAndLimitUnwindStaysLimit) {
   ASSERT_EQ(grcore_context_port(context,&port),GRCORE_OK);
   ASSERT_EQ(grcore_port_post(port,GRCORE_REQUEST_TERMINATE),GRCORE_OK);
   grcore_port_release(port);
-  EXPECT_EQ(glwasm_runtime_invoke_nested(wasm,context,caller,0x1235,"run",
+  EXPECT_EQ(step::invoke_nested(wasm,context,caller,0x1235,"run",
       nullptr,0,&value),GLWASM_ERR_LIMIT);
   EXPECT_NE(glwasm_runtime_last_trap(wasm),GLWASM_TRAP_UNREACHABLE);
   ASSERT_EQ(glwasm_runtime_unbind_boundary_context(wasm),GLWASM_OK);
@@ -831,7 +832,7 @@ TEST(WasmBoundary, CompiledTangDescriptorDispatchesIntoWasmOnSharedContext) {
   // of the forced-JIT checks above.
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(state.wasm,
       GLWASM_TEST_JIT_INTERPRETER),GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke_export(state.wasm,"run",&stale,1,
+  EXPECT_EQ(step::invoke_export(state.wasm,"run",&stale,1,
       &stale_result),GLWASM_ERR_GUEST);
   EXPECT_EQ(state.table.leases,0u);
   EXPECT_EQ(state.table.active_roots,0u);
@@ -889,18 +890,18 @@ TEST(WasmBoundary, CompiledTangDescriptorDispatchesIntoWasmOnSharedContext) {
   ASSERT_EQ(grcore_port_post(pause_port,GRCORE_REQUEST_INTERRUPT),GRCORE_OK);
   grcore_port_release(pause_port);
   uint64_t paused_result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_nested(second.wasm,second_context,
+  EXPECT_EQ(step::invoke_nested(second.wasm,second_context,
       second.tang_engine,56,"compiled_probe",nullptr,0,&paused_result),
-      GLWASM_ERR_PAUSED);
+      step::kPaused);
   EXPECT_EQ(grcore_activation_count(grcore_context_stack(second_context)),1u);
   GRCORE_PollIdentity interpreter_poll{};
   ASSERT_EQ(grcore_context_poll_identity(second_context,&interpreter_poll),
       GRCORE_OK);
-  ASSERT_EQ(glwasm_runtime_resume_nested(second.wasm,second_context,
+  ASSERT_EQ(step::resume_nested(second.wasm,second_context,
       second.tang_engine,56,&paused_result),GLWASM_OK);
   EXPECT_EQ(paused_result,55u);
   EXPECT_EQ(grcore_activation_count(grcore_context_stack(second_context)),0u);
-  ASSERT_EQ(glwasm_runtime_invoke_nested(second.wasm,second_context,
+  ASSERT_EQ(step::invoke_nested(second.wasm,second_context,
       second.tang_engine,56,"reset",nullptr,0,&reset_result),GLWASM_OK);
   EXPECT_EQ(grcore_activation_count(grcore_context_stack(second_context)),0u);
   uint64_t interpreted_results[4]={0};
@@ -909,7 +910,7 @@ TEST(WasmBoundary, CompiledTangDescriptorDispatchesIntoWasmOnSharedContext) {
       "compiled_probe"};
   for(size_t i=0;i<4;i++){
     const uint64_t before=grcore_context_fuel_used(second_context);
-    ASSERT_EQ(glwasm_runtime_invoke_nested(second.wasm,second_context,
+    ASSERT_EQ(step::invoke_nested(second.wasm,second_context,
         second.tang_engine,56,measured_exports[i],nullptr,0,
         &interpreted_results[i]),GLWASM_OK);
     interpreted_fuel[i]=grcore_context_fuel_used(second_context)-before;
@@ -918,7 +919,7 @@ TEST(WasmBoundary, CompiledTangDescriptorDispatchesIntoWasmOnSharedContext) {
   EXPECT_EQ(interpreted_results[1],2u);
   EXPECT_EQ(interpreted_results[2],2u);
   EXPECT_EQ(interpreted_results[3],55u);
-  ASSERT_EQ(glwasm_runtime_invoke_nested(second.wasm,second_context,
+  ASSERT_EQ(step::invoke_nested(second.wasm,second_context,
       second.tang_engine,56,"reset",nullptr,0,&reset_result),GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(second.wasm,
       GLWASM_TEST_JIT_REQUIRE),GLWASM_OK);
@@ -926,9 +927,9 @@ TEST(WasmBoundary, CompiledTangDescriptorDispatchesIntoWasmOnSharedContext) {
   ASSERT_EQ(grcore_context_port(second_context,&pause_port),GRCORE_OK);
   ASSERT_EQ(grcore_port_post(pause_port,GRCORE_REQUEST_INTERRUPT),GRCORE_OK);
   grcore_port_release(pause_port);
-  EXPECT_EQ(glwasm_runtime_invoke_nested(second.wasm,second_context,
+  EXPECT_EQ(step::invoke_nested(second.wasm,second_context,
       second.tang_engine,56,"compiled_probe",nullptr,0,&paused_result),
-      GLWASM_ERR_PAUSED);
+      step::kPaused);
   EXPECT_EQ(grcore_activation_count(grcore_context_stack(second_context)),1u);
   GRCORE_PollIdentity compiled_poll{};
   ASSERT_EQ(grcore_context_poll_identity(second_context,&compiled_poll),
@@ -936,7 +937,7 @@ TEST(WasmBoundary, CompiledTangDescriptorDispatchesIntoWasmOnSharedContext) {
   EXPECT_EQ(compiled_poll.engine,interpreter_poll.engine);
   EXPECT_EQ(compiled_poll.function,interpreter_poll.function);
   EXPECT_EQ(compiled_poll.offset,interpreter_poll.offset);
-  ASSERT_EQ(glwasm_runtime_resume_nested(second.wasm,second_context,
+  ASSERT_EQ(step::resume_nested(second.wasm,second_context,
       second.tang_engine,56,&paused_result),GLWASM_OK);
   EXPECT_EQ(paused_result,55u);
   EXPECT_EQ(grcore_activation_count(grcore_context_stack(second_context)),0u);
@@ -968,7 +969,7 @@ TEST(WasmBoundary, CompiledTangDescriptorDispatchesIntoWasmOnSharedContext) {
   EXPECT_EQ(second_probe_stats.guest_visible_exits,0u);
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(second.wasm,
       GLWASM_TEST_JIT_INTERPRETER),GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke_nested(second.wasm,second_context,
+  ASSERT_EQ(step::invoke_nested(second.wasm,second_context,
       second.tang_engine,56,"read",nullptr,0,&output[0]),GLWASM_OK);
   EXPECT_EQ(output[0],0u);
   ASSERT_EQ(grcore_stack_pop(grcore_context_stack(second_context)),GRCORE_OK);
@@ -1010,7 +1011,7 @@ TEST(WasmBoundary, WasmExceptionIdentityReturnsAcrossTheForeignBoundary) {
   ASSERT_EQ(grcore_engine_register(context,&tang_descriptor,&tang),GRCORE_OK);
 
   uint64_t ignored=0;
-  EXPECT_EQ(glwasm_runtime_invoke_nested(wasm,context,tang,0x7711,"raise",
+  EXPECT_EQ(step::invoke_nested(wasm,context,tang,0x7711,"raise",
       nullptr,0,&ignored),GLWASM_ERR_GUEST);
   GLWASM_ForeignException foreign{};
   ASSERT_EQ(glwasm_runtime_last_foreign_exception(wasm,&foreign),GLWASM_OK);
@@ -1019,7 +1020,7 @@ TEST(WasmBoundary, WasmExceptionIdentityReturnsAcrossTheForeignBoundary) {
 
   const uint64_t arguments[]={foreign.identity};
   uint64_t results[1]={0};uint32_t result_count=1;
-  EXPECT_EQ(glwasm_runtime_invoke_nested_results(wasm,context,tang,0x7711,
+  EXPECT_EQ(step::invoke_nested_results(wasm,context,tang,0x7711,
       "roundtrip",arguments,1,results,&result_count),GLWASM_OK);
   EXPECT_EQ(result_count,1u);
   EXPECT_EQ(results[0],foreign.identity);
@@ -1038,7 +1039,7 @@ TEST(WasmBoundary, WasmExceptionIdentityReturnsAcrossTheForeignBoundary) {
   EXPECT_EQ(glwasm_runtime_bind_boundary_context(other_wasm,context,
       &other_engine),GLWASM_OK);
   EXPECT_NE(other_engine,0u);
-  EXPECT_EQ(glwasm_runtime_invoke_nested_results(other_wasm,context,
+  EXPECT_EQ(step::invoke_nested_results(other_wasm,context,
       tang,0x7711,"roundtrip",&owner_identity,1,other_results,
       &other_result_count),GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_foreign_exception(other_wasm,&foreign_owner),
@@ -1077,10 +1078,10 @@ TEST(WasmBoundary, SharedCompiledModuleRemainsRegisteredUntilLastRuntimeUnbinds)
       GLWASM_OK);
 
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke_nested(first, context, caller, 0x7711,
+  ASSERT_EQ(step::invoke_nested(first, context, caller, 0x7711,
       "answer", nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
-  ASSERT_EQ(glwasm_runtime_invoke_nested(second, context, caller, 0x7711,
+  ASSERT_EQ(step::invoke_nested(second, context, caller, 0x7711,
       "answer", nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   EXPECT_EQ(grcore_code_registered_count(context), 1u);
@@ -1088,7 +1089,7 @@ TEST(WasmBoundary, SharedCompiledModuleRemainsRegisteredUntilLastRuntimeUnbinds)
   ASSERT_EQ(glwasm_runtime_unbind_boundary_context(first), GLWASM_OK);
   glwasm_runtime_destroy(first);
   EXPECT_EQ(grcore_code_registered_count(context), 1u);
-  ASSERT_EQ(glwasm_runtime_invoke_nested(second, context, caller, 0x7711,
+  ASSERT_EQ(step::invoke_nested(second, context, caller, 0x7711,
       "answer", nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   ASSERT_EQ(glwasm_runtime_unbind_boundary_context(second), GLWASM_OK);
@@ -1124,7 +1125,7 @@ GLWASM_Result suspend_ask(const GLWASM_HostCall *call,uint64_t *out){
   auto *d=static_cast<SuspendDriver *>(call->user);
   ++d->initial_calls;
   if(out)*out=0;
-  return d->ask_pauses?GLWASM_ERR_PAUSED:GLWASM_ERR_SUSPENDED;
+  return d->ask_pauses?GLWASM_CALLBACK_PAUSE:GLWASM_ERR_SUSPENDED;
 }
 
 GLWASM_Result suspend_answer(const GLWASM_HostCall *call,uint64_t *out){
@@ -1425,7 +1426,7 @@ TEST(WasmSuspension, AHostCallbackCannotPauseInsideASuspendableInvocation) {
   GRCORE_Outcome outcome{};
   (void)grcore_run(d.context,suspend_driver,&d,&outcome);
   EXPECT_NE(d.result,GLWASM_OK);
-  EXPECT_NE(d.result,GLWASM_ERR_PAUSED);
+  EXPECT_EQ(d.result,GLWASM_ERR_INVALID);
   EXPECT_EQ(d.suspensions,0u);
   EXPECT_NE(outcome,GRCORE_OUTCOME_PAUSED);
   (void)glwasm_runtime_unbind_boundary_context(d.wasm);
@@ -1454,7 +1455,7 @@ TEST(WasmSuspension, AbandonedRunLeavesNoAfterEffect) {
   ASSERT_EQ(d.result,GLWASM_ERR_SUSPENDED);
   ASSERT_EQ(glwasm_runtime_unbind_boundary_context(d.wasm),GLWASM_OK);
   uint64_t after=9;
-  EXPECT_EQ(glwasm_runtime_invoke_export(d.wasm,"after",nullptr,0,&after),
+  EXPECT_EQ(step::invoke_export(d.wasm,"after",nullptr,0,&after),
       GLWASM_OK);
   EXPECT_EQ(after,0u);
   EXPECT_EQ(grcore_context_destroy(d.context),GRCORE_OK);
@@ -1471,7 +1472,7 @@ TEST(WasmSuspension, SuspendingOutsideASuspendableInvocationIsRefused) {
   ASSERT_NE(d.wasm,nullptr);
   uint64_t argument=2,value=0;
   /* A plain invocation: the callback's suspension is a failure of the call. */
-  EXPECT_EQ(glwasm_runtime_invoke_export(d.wasm,"sum",&argument,1,&value),
+  EXPECT_EQ(step::invoke_export(d.wasm,"sum",&argument,1,&value),
       GLWASM_ERR_INVALID);
   GRCORE_Group *group=nullptr;GRCORE_Context *context=nullptr;
   ASSERT_EQ(grcore_group_create(nullptr,nullptr,&group),GRCORE_OK);
@@ -1569,10 +1570,10 @@ TEST(WasmBoundary, AStoreCreatedInAGroupJoinsItAndLeavesItAlive) {
       nullptr, nullptr, &m), GLWASM_OK);
   GLWASM_InstantiateError error{};
   GLWASM_Runtime *instance = nullptr;
-  ASSERT_EQ(glwasm_store_instantiate(store, m, nullptr, 0, 1, &error,
+  ASSERT_EQ(step::instantiate(store, m, nullptr, 0, 1, &error,
       &instance), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(instance, "seven", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(instance, "seven", nullptr, 0,
       &value), GLWASM_OK);
   EXPECT_EQ(value, 7u);
   glwasm_store_destroy(store);

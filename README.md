@@ -155,8 +155,11 @@ decode. Instantiate with `glwasm_runtime_create_with_imports`; every imported
 function must have an exact module-and-field entry in its allowlist. Imports
 under `tang.*` also require `allow_tang_v1_imports` in the decoded module
 policy; this capability is disabled by every preset and grants only the
-`tang.v1` version. Destroy instances before their borrowed module, and resume a paused call with
-`glwasm_runtime_resume`.
+`tang.v1` version. Destroy instances before their borrowed module.
+
+A pause is not an error. Every entry that can pause returns `GLWASM_OK` and
+writes runtime-core's `GRCORE_Outcome`: finished, with the results, or paused,
+to be continued with `glwasm_runtime_resume` (or the nested form).
 
 The module policy's `jit_disabled_cpu_features` selects an immutable JIT cache
 key. Presets disable optional CPU features for portable baseline code. A
@@ -169,8 +172,8 @@ so unbinding or destroying one leaves the other's compiled code available.
 The linker accepts exact module-and-field grants for functions, memories,
 tables, globals, and tags. Resource imports use typed provider callbacks; memory
 and table access holds a short lease that ends before polling or growth. A host
-callback that pauses must provide an explicit resume callback, so resuming does
-not repeat the callback's initial side effects.
+callback that answers `GLWASM_CALLBACK_PAUSE` must provide an explicit resume
+callback, so resuming does not repeat the callback's initial side effects.
 
 Paused snapshots preserve the guest stack and instance state, including globals,
 memories, tables, and segment drop state. Snapshot creation reports

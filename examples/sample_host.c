@@ -44,14 +44,15 @@ int main(int argc, char **argv) {
   }
 
   /* The store's budgets are the policy's: a runaway plugin runs out of
-   * fuel and comes back paused, never unbounded. */
+   * fuel and is stopped, never unbounded. */
   GLWASM_Store *store = NULL;
   result = glwasm_store_create(&policy, &store);
   GLWASM_Runtime *runtime = NULL;
   GLWASM_InstantiateError error = {0};
+  GRCORE_Outcome outcome = GRCORE_OUTCOME_FINISHED;
   if (result == GLWASM_OK)
     result = glwasm_store_instantiate(store, module, NULL, 0, 1, &error,
-        &runtime);
+        &runtime, &outcome);
   glwasm_module_destroy(module);
   if (result != GLWASM_OK) {
     fprintf(stderr, "plugin instance failed: %s\n", glwasm_result_string(result));
@@ -60,8 +61,11 @@ int main(int argc, char **argv) {
   }
 
   uint64_t ignored = 0;
-  result = glwasm_runtime_invoke_export(runtime, "run", NULL, 0, &ignored);
-  if (result == GLWASM_ERR_PAUSED) {
+  result = glwasm_runtime_invoke_export(runtime, "run", NULL, 0, &ignored,
+      &outcome);
+  if (result == GLWASM_ERR_LIMIT) {
+    puts("plugin stopped at its budget");
+  } else if (result == GLWASM_OK && outcome == GRCORE_OUTCOME_PAUSED) {
     uint32_t function = 0;
     uint64_t offset = 0;
     if (glwasm_runtime_pause_position(runtime, &function, &offset) == GLWASM_OK)

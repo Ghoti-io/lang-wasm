@@ -14,6 +14,7 @@
 #include <ghoti.io/lang-wasm/macros.h>
 #include <ghoti.io/lang-wasm/policy.h>
 #include <ghoti.io/runtime-core/b/context.h>
+#include <ghoti.io/runtime-core/b/run.h>
 #include <ghoti.io/runtime-core/a/engine.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -118,16 +119,17 @@ GLWASM_API GLWASM_Result glwasm_runtime_unbind_boundary_context(
     GLWASM_Runtime *runtime);
 
 /** Scalar compatibility callback. It supports zero or one result. Return
- * ::GLWASM_ERR_PAUSED, or ::GLWASM_ERR_SUSPENDED inside an invocation made by
+ * ::GLWASM_CALLBACK_PAUSE, or ::GLWASM_ERR_SUSPENDED inside an invocation made by
  * ::glwasm_runtime_invoke_suspendable, only when the import binding also
  * supplies `resume`.
  * Side effects completed before that return remain complete. */
 typedef GLWASM_Result (*GLWASM_HostFunction)(
     const GLWASM_HostCall *call, uint64_t *result);
-/** Continue a scalar host callback that previously returned ::GLWASM_ERR_PAUSED.
+/** Continue a scalar host callback that previously returned
+ * ::GLWASM_CALLBACK_PAUSE.
  * The same call arguments and user pointer are supplied. The host stores
  * continuation state in its user object; the initial callback is never
- * repeated after a pause. This entrypoint may return PAUSED again. */
+ * repeated after a pause. This entrypoint may ask to pause again. */
 typedef GLWASM_Result (*GLWASM_HostResumeFunction)(
     const GLWASM_HostCall *call, uint64_t *result);
 /** Result-slice host callback. `results` has `call->result_count` slots; a
@@ -348,6 +350,14 @@ GLWASM_API GLWASM_Result glwasm_store_set_fuel(GLWASM_Store *store,
  * functions stay valid wherever it placed them: the store keeps it. No
  * instance is returned then, and `error` says where and why.
  *
+ * A pause in the start function is not a failure (see "A pause is not an
+ * error" below): the instance is returned, `*out_outcome` is
+ * ::GRCORE_OUTCOME_PAUSED, and the start function is continued with
+ * ::glwasm_runtime_resume_results, with a result capacity of 0. A trap or a
+ * limit met after that is that call's, with the instance already made.
+ * `out_outcome` is required, and is written only when the return is
+ * ::GLWASM_OK.
+ *
  * The store retains `module`. Binding strings and type arrays need remain
  * valid only through this call; provider structs, provider state, imported
  * global slots and callback user state must outlive the store.
@@ -355,7 +365,7 @@ GLWASM_API GLWASM_Result glwasm_store_set_fuel(GLWASM_Store *store,
 GLWASM_API GLWASM_Result glwasm_store_instantiate(GLWASM_Store *store,
     GLWASM_Module *module, const GLWASM_HostImport *imports,
     size_t import_count, int allow_start, GLWASM_InstantiateError *error,
-    GLWASM_Runtime **out_runtime);
+    GLWASM_Runtime **out_runtime, GRCORE_Outcome *out_outcome);
 
 /** The store an instance belongs to. */
 GLWASM_API GLWASM_Store * glwasm_runtime_store(const GLWASM_Runtime *runtime);
@@ -394,26 +404,37 @@ GLWASM_API GLWASM_Result glwasm_store_funcref(const GLWASM_Store *store,
 /** The trap that ended the store's last invocation, or ::GLWASM_TRAP_NONE. */
 GLWASM_API GLWASM_Trap glwasm_store_last_trap(const GLWASM_Store *store);
 
+/*
+ * A pause is not an error. Every entry that can pause returns ::GLWASM_OK and
+ * writes runtime-core's outcome to `out_outcome` (b/run.h), as
+ * ::grcore_run does: ::GRCORE_OUTCOME_FINISHED, with the results written, or
+ * ::GRCORE_OUTCOME_PAUSED, with no result written and the invocation to be
+ * resumed. `out_outcome` is required, and is written only when the return is
+ * ::GLWASM_OK. A pause's keys and location are read from the context
+ * (::grcore_context_pause_key_count, ::grcore_context_pause_location).
+ */
+
 /** Invoke a function by module function index using Wasm value bit patterns. */
 GLWASM_API GLWASM_Result glwasm_runtime_invoke(GLWASM_Runtime *runtime,
     uint32_t function, const uint64_t *arguments, uint32_t argument_count,
-    uint64_t *result);
+    uint64_t *result, GRCORE_Outcome *out_outcome);
 /** Invoke a function with a caller-owned result slice. `result_count` is an
  * in/out value: capacity on entry and number of results on success. If the
  * capacity is too small, ::GLWASM_ERR_LIMIT is returned and `result_count` is
  * set to the required arity. The buffer must remain writable through resume. */
 GLWASM_API GLWASM_Result glwasm_runtime_invoke_results(
     GLWASM_Runtime *runtime,uint32_t function,const uint64_t *arguments,
-    uint32_t argument_count,uint64_t *results,uint32_t *result_count);
+    uint32_t argument_count,uint64_t *results,uint32_t *result_count,
+    GRCORE_Outcome *out_outcome);
 
-/** Resume an invocation that returned ::GLWASM_ERR_PAUSED. */
+/** Resume a paused invocation. */
 GLWASM_API GLWASM_Result glwasm_runtime_resume(GLWASM_Runtime *runtime,
-    uint64_t *result, int *paused);
+    uint64_t *result, GRCORE_Outcome *out_outcome);
 /** Resume the result-slice invocation. Capacity and buffer rules match
  * ::glwasm_runtime_invoke_results; the buffer may be replaced on resume. */
 GLWASM_API GLWASM_Result glwasm_runtime_resume_results(
     GLWASM_Runtime *runtime,uint64_t *results,uint32_t *result_count,
-    int *paused);
+    GRCORE_Outcome *out_outcome);
 /** Read the paused Wasm function index and module byte offset. */
 GLWASM_API GLWASM_Result glwasm_runtime_pause_position(
     const GLWASM_Runtime *runtime, uint32_t *function, uint64_t *module_offset);
@@ -435,26 +456,27 @@ GLWASM_API void glwasm_snapshot_release(GLWASM_Snapshot *snapshot);
 /** Invoke an exported function by exact byte name. */
 GLWASM_API GLWASM_Result glwasm_runtime_invoke_export(
     GLWASM_Runtime *runtime, const char *name, const uint64_t *arguments,
-    uint32_t argument_count, uint64_t *result);
+    uint32_t argument_count, uint64_t *result, GRCORE_Outcome *out_outcome);
 /** Invoke an export with a caller-owned result slice. `result_count` is
  * capacity on entry and arity on success; when capacity is too small, the
  * function returns ::GLWASM_ERR_LIMIT and writes the required arity. */
 GLWASM_API GLWASM_Result glwasm_runtime_invoke_export_results(
     GLWASM_Runtime *runtime,const char *name,const uint64_t *arguments,
-    uint32_t argument_count,uint64_t *results,uint32_t *result_count);
+    uint32_t argument_count,uint64_t *results,uint32_t *result_count,
+    GRCORE_Outcome *out_outcome);
 
 /** Invoke a named Wasm export across an engine boundary in an adopted core
  * context. `context` is borrowed and must outlive the call and any paused
  * continuation. `caller` must identify a registered engine in that context;
  * `instance_token` is a nonzero, context-unique opaque identity owned by the
  * caller. This function retains neither the context nor the token. If it
- * returns GLWASM_ERR_PAUSED, resume with the same context, caller, and token.
- * May return GLWASM_ERR_PAUSED again; after completion the nested state clears. */
+ * pauses, resume with the same context, caller, and token. It may pause
+ * again; after completion the nested state clears. */
 GLWASM_API GLWASM_Result glwasm_runtime_invoke_nested(
     GLWASM_Runtime *runtime, GRCORE_Context *context,
     GRCORE_EngineId caller, uintptr_t instance_token,
     const char *export_name, const uint64_t *arguments,
-    uint32_t argument_count, uint64_t *result);
+    uint32_t argument_count, uint64_t *result, GRCORE_Outcome *out_outcome);
 /** Nested result-slice form; capacity and reporting rules match
  * ::glwasm_runtime_invoke_results. On pause, the caller must retain a writable
  * result buffer through resume or supply a replacement to the result-slice
@@ -462,7 +484,8 @@ GLWASM_API GLWASM_Result glwasm_runtime_invoke_nested(
 GLWASM_API GLWASM_Result glwasm_runtime_invoke_nested_results(
     GLWASM_Runtime *runtime,GRCORE_Context *context,GRCORE_EngineId caller,
     uintptr_t instance_token,const char *export_name,const uint64_t *arguments,
-    uint32_t argument_count,uint64_t *results,uint32_t *result_count);
+    uint32_t argument_count,uint64_t *results,uint32_t *result_count,
+    GRCORE_Outcome *out_outcome);
 
 /** Read the opaque exception from the most recent nested invocation that
  * returned ::GLWASM_ERR_GUEST because of an uncaught Wasm exception. The
@@ -472,17 +495,19 @@ GLWASM_API GLWASM_Result glwasm_runtime_invoke_nested_results(
 GLWASM_API GLWASM_Result glwasm_runtime_last_foreign_exception(
     const GLWASM_Runtime *runtime,GLWASM_ForeignException *out_exception);
 
-/** Resume a nested Wasm invocation that returned GLWASM_ERR_PAUSED. The same
+/** Resume a paused nested Wasm invocation. The same
  * borrowed context, caller engine, and instance token must be supplied and
- * remain valid. May return GLWASM_ERR_PAUSED again; after completion the
- * nested state is cleared. */
+ * remain valid. It may pause again; after completion the nested state is
+ * cleared. */
 GLWASM_API GLWASM_Result glwasm_runtime_resume_nested(
     GLWASM_Runtime *runtime, GRCORE_Context *context,
-    GRCORE_EngineId caller, uintptr_t instance_token, uint64_t *result);
+    GRCORE_EngineId caller, uintptr_t instance_token, uint64_t *result,
+    GRCORE_Outcome *out_outcome);
 /** Resume a nested result-slice call. The result buffer may be replaced. */
 GLWASM_API GLWASM_Result glwasm_runtime_resume_nested_results(
     GLWASM_Runtime *runtime,GRCORE_Context *context,GRCORE_EngineId caller,
-    uintptr_t instance_token,uint64_t *results,uint32_t *result_count);
+    uintptr_t instance_token,uint64_t *results,uint32_t *result_count,
+    GRCORE_Outcome *out_outcome);
 
 /**
  * An invocation that a host callback suspended: its Wasm frames, held off the
@@ -520,7 +545,7 @@ typedef struct GLWASM_Suspension GLWASM_Suspension;
  * the runtime poll's rule: deferred to the calling engine's next guest poll
  * where runtime-core defers one, an unwind with ::GLWASM_ERR_LIMIT where it
  * does not. For the same reason a host callback may not return
- * ::GLWASM_ERR_PAUSED inside it (the call fails with ::GLWASM_ERR_INVALID);
+ * ::GLWASM_CALLBACK_PAUSE inside it (the call fails with ::GLWASM_ERR_INVALID);
  * it suspends instead.
  *
  * @return ::GLWASM_OK; ::GLWASM_ERR_SUSPENDED with `*out_suspension` set; or a

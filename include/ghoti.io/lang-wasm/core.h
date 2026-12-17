@@ -42,8 +42,8 @@ extern "C" {
  * the string table is complete.
  *
  * The established shared result values retain their numeric assignments.
- * Validation, guest-trap, and paused outcomes are appended before the count
- * so they remain distinct from malformed input and caller errors.
+ * Validation, guest-trap, and host-callback answers are appended before the
+ * count so they remain distinct from malformed input and caller errors.
  */
 typedef enum {
   GLWASM_OK = 0,           ///< The operation succeeded.
@@ -59,7 +59,9 @@ typedef enum {
   GLWASM_ERR_INTERNAL,     ///< The library's own invariant failed.
   GLWASM_ERR_VALIDATE,     ///< The bytes are Wasm, and they break a rule.
   GLWASM_ERR_GUEST,        ///< Guest execution trapped.
-  GLWASM_ERR_PAUSED,       ///< Guest execution paused and can be resumed.
+  GLWASM_CALLBACK_PAUSE,   ///< A host callback's answer that asks to pause
+                           ///< (host.h). No function of this library returns
+                           ///< it: a pause is runtime-core's outcome.
   GLWASM_ERR_LINK,         ///< An import could not be resolved by the host.
   GLWASM_ERR_SUSPENDED,    ///< A host callback suspended a nested invocation
                            ///< (::glwasm_runtime_invoke_suspendable).

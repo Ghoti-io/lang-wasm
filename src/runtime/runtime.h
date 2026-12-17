@@ -83,27 +83,7 @@ GLWASM_Result glwasm_runtime_create_with_imports(GLWASM_Module *module,
 
 /* The runtime retains the module until runtime destruction. */
 void glwasm_runtime_destroy(GLWASM_Runtime *runtime);
-/* Arguments and the result use Wasm value bits in zero-extended 64-bit words:
- * i32/f32 occupy the low 32 bits, and i64/f64 use all 64 bits. The function
- * signature determines each word's type. */
-GLWASM_Result glwasm_runtime_invoke(GLWASM_Runtime *runtime, uint32_t function,
-    const uint64_t *args, uint32_t nargs, uint64_t *result);
-GLWASM_Result glwasm_runtime_invoke_results(GLWASM_Runtime *runtime,
-    uint32_t function,const uint64_t *args,uint32_t nargs,uint64_t *results,
-    uint32_t *result_count);
-/* Test-only mixed-engine entry. Executes one Wasm export synchronously on an
- * already-running runtime-core context, preserving the caller's frames. */
-GLWASM_Result glwasm_runtime_invoke_nested(GLWASM_Runtime *runtime,
-    GRCORE_Context *context, GRCORE_EngineId caller, uintptr_t instance_token,
-    const char *export_name, const uint64_t *args, uint32_t nargs,
-    uint64_t *result);
-/* A pause returns GLWASM_ERR_PAUSED while keeping the run active; resume it or
- * destroy the runtime before starting another invocation. Fuel and depth
- * exhaustion return GLWASM_ERR_LIMIT and do not leave a resumable run. */
-GLWASM_Result glwasm_runtime_resume(GLWASM_Runtime *runtime, uint64_t *result,
-    int *paused);
-GLWASM_Result glwasm_runtime_resume_results(GLWASM_Runtime *runtime,
-    uint64_t *results,uint32_t *result_count,int *paused);
+/* Invocation and resume are public (host.h). */
 GLWASM_Result glwasm_runtime_request_test_pause(GLWASM_Runtime *runtime);
 /* Test-only: make exhausted fuel pause, resumably, instead of unwinding,
  * so a host can stop a run at a fuel count it chose. */

@@ -29,6 +29,7 @@
 
 #include "module_internal.h"
 #include "runtime/runtime.h"
+#include "step.h"
 
 #include <gtest/gtest.h>
 
@@ -649,7 +650,7 @@ TEST(Decode, RuntimeExecutesNumericFunctionOnGuestStack) {
   GLWASM_Runtime *runtime = nullptr;
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &value), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &value), GLWASM_OK);
   EXPECT_EQ(value, 42u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -670,9 +671,9 @@ TEST(Decode, RuntimeRunsStartAndUsesPortableArithmeticShift) {
   GLWASM_Runtime *runtime = nullptr;
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &value), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 1, nullptr, 0, &value), GLWASM_OK);
   EXPECT_EQ(value, UINT32_C(0xfffffffc));
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 2, nullptr, 0, &value), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 2, nullptr, 0, &value), GLWASM_OK);
   EXPECT_EQ(value, 42u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -690,7 +691,7 @@ TEST(Decode, RuntimePropagatesMultiResultCalleeAndClearsOutputOnFailure) {
   GLWASM_Runtime *runtime = nullptr;
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &value), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 1, nullptr, 0, &value), GLWASM_OK);
   EXPECT_EQ(value, 1u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -727,7 +728,7 @@ TEST(Decode, RuntimeUsesConfiguredGuestDepthAndMovingStack) {
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_set_test_limits(runtime, UINT64_MAX, 3, 1), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &value), GLWASM_ERR_LIMIT);
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &value), GLWASM_ERR_LIMIT);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
 }
@@ -743,7 +744,7 @@ TEST(Decode, RuntimeReportsMappedWasmTrapKind) {
   GLWASM_Runtime *runtime = nullptr;
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &value), GLWASM_ERR_GUEST);
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &value), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_DIVIDE_BY_ZERO);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -761,9 +762,9 @@ TEST(Decode, RuntimePausesAndResumesAtSavedInstruction) {
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_request_test_pause(runtime), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &value), GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &value), step::kPaused);
   int paused = 0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime, &value, &paused), GLWASM_OK);
+  EXPECT_EQ(step::resume(runtime, &value, &paused), GLWASM_OK);
   EXPECT_EQ(paused, 0);
   EXPECT_EQ(value, 42u);
   EXPECT_EQ(glwasm_runtime_test_fuel_used(runtime), module->funcs[0].nins);
@@ -784,7 +785,7 @@ TEST(Decode, RuntimeExecutesLocalsAndDirectGuestCalls) {
   GLWASM_Runtime *runtime = nullptr;
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &value), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 1, nullptr, 0, &value), GLWASM_OK);
   EXPECT_EQ(value, 42u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -805,7 +806,7 @@ TEST(Decode, RuntimeExecutesGlobalAndIfElse) {
   GLWASM_Runtime *runtime = nullptr;
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &value), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &value), GLWASM_OK);
   EXPECT_EQ(value, 42u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -826,7 +827,7 @@ TEST(Decode, RuntimeExecutesCallIndirect) {
   GLWASM_Runtime *runtime = nullptr;
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &value), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 1, nullptr, 0, &value), GLWASM_OK);
   EXPECT_EQ(value, 42u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -850,11 +851,11 @@ TEST(Decode, RuntimeMatchesStructuralIndirectTypesAndRecoversAfterTrap) {
   GLWASM_Runtime *runtime = nullptr;
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   uint64_t value = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &value),
+  EXPECT_EQ(step::invoke(runtime, 1, nullptr, 0, &value),
             GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime),
       GLWASM_TRAP_INDIRECT_CALL_TYPE_MISMATCH);
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 2, nullptr, 0, &value), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 2, nullptr, 0, &value), GLWASM_OK);
   EXPECT_EQ(value, 42u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -877,7 +878,7 @@ TEST(Decode, WatTypeUseOffsetsLocalsPastParameters) {
   GLWASM_Runtime *runtime = nullptr;
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   const uint64_t arg=42;uint64_t value=0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime,0,&arg,1,&value),GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime,0,&arg,1,&value),GLWASM_OK);
   EXPECT_EQ(value,0u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -1120,7 +1121,8 @@ TEST(Decode, ResultStringsCoverTheEnum) {
   }
   EXPECT_STREQ(glwasm_result_string(GLWASM_ERR_LIMIT), "Limit exceeded");
   EXPECT_STREQ(glwasm_result_string(GLWASM_ERR_VALIDATE), "Validation failed");
-  EXPECT_STREQ(glwasm_result_string(GLWASM_ERR_PAUSED), "Guest paused");
+  EXPECT_STREQ(glwasm_result_string(GLWASM_CALLBACK_PAUSE),
+      "Host callback asked to pause");
   EXPECT_STREQ(glwasm_result_string(GLWASM_RESULT_COUNT), "Unknown error");
   EXPECT_NE(glwasm_version_string(), nullptr);
   EXPECT_EQ(glwasm_version_number(), GLWASM_VERSION_NUMBER);

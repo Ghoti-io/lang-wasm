@@ -11,6 +11,7 @@
 #include <ghoti.io/lang-wasm/policy.h>
 #include "module_internal.h"
 #include "runtime/runtime.h"
+#include "step.h"
 #include <ghoti.io/lang-wasm/parse.h>
 #include <gtest/gtest.h>
 
@@ -76,7 +77,7 @@ TEST(WasmRuntime, ValidatesArgumentsTrapsAndExecutesResolvedBrTable) {
       const GLWASM_Export & exported = module->exports[i];
       if (exported.kind == GLWASM_EXT_FUNC &&
           std::string(exported.name.bytes, exported.name.length) == name)
-        return glwasm_runtime_invoke(runtime, exported.index, args, nargs,
+        return step::invoke(runtime, exported.index, args, nargs,
                                      result);
     }
     return GLWASM_ERR_INVALID;
@@ -141,7 +142,7 @@ TEST(WastAdapter, LinearMemoryIsInstanceLocalAndBoundsChecked) {
     for(uint32_t i=0;i<module->nexports;i++) {
       const GLWASM_Export &e=module->exports[i];
       if(e.kind==GLWASM_EXT_FUNC&&std::string(e.name.bytes,e.name.length)==name)
-        return glwasm_runtime_invoke(runtime,e.index,args,nargs,result);
+        return step::invoke(runtime,e.index,args,nargs,result);
     }
     return GLWASM_ERR_INVALID;
   };
@@ -188,11 +189,11 @@ TEST(WastAdapter, BulkMemoryInitializesAndDropsPassiveData) {
   ASSERT_EQ(glwasm_runtime_create(module,&runtime),GLWASM_OK);
   uint64_t result=0;
   const GLWASM_Export &bulk=module->exports[0];
-  ASSERT_EQ(glwasm_runtime_invoke(runtime,bulk.index,nullptr,0,&result),GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime,bulk.index,nullptr,0,&result),GLWASM_OK);
   EXPECT_EQ(result,UINT64_C(0x00636261));
   uint32_t zero_function=module->exports[1].index;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime,zero_function,nullptr,0,&result),GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke(runtime,bulk.index,nullptr,0,&result),GLWASM_ERR_GUEST);
+  EXPECT_EQ(step::invoke(runtime,zero_function,nullptr,0,&result),GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime,bulk.index,nullptr,0,&result),GLWASM_ERR_GUEST);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
 }
@@ -226,7 +227,7 @@ TEST(WastAdapter, Memory64AndTable64KeepWideAddressesAndReferences) {
     for(uint32_t i=0;i<module->nexports;i++) {
       const GLWASM_Export &e=module->exports[i];
       if(e.kind==GLWASM_EXT_FUNC&&std::string(e.name.bytes,e.name.length)==name)
-        return glwasm_runtime_invoke(runtime,e.index,args,nargs,result);
+        return step::invoke(runtime,e.index,args,nargs,result);
     }
     return GLWASM_ERR_INVALID;
   };
@@ -277,7 +278,7 @@ TEST(WastAdapter, BulkTableOperationsRespectReferenceAndDropSemantics) {
     for(uint32_t i=0;i<module->nexports;i++) {
       const GLWASM_Export &e=module->exports[i];
       if(e.kind==GLWASM_EXT_FUNC&&std::string(e.name.bytes,e.name.length)==name)
-        return glwasm_runtime_invoke(runtime,e.index,nullptr,0,result);
+        return step::invoke(runtime,e.index,nullptr,0,result);
     }
     return GLWASM_ERR_INVALID;
   };
@@ -304,7 +305,7 @@ static GLWASM_Result host_pause_once(const GLWASM_HostCall *call,uint64_t *) {
   if(!call||!call->user)return GLWASM_ERR_INVALID;
   auto *state=static_cast<HostPauseFixture *>(call->user);
   ++state->initial_calls;
-  return GLWASM_ERR_PAUSED;
+  return GLWASM_CALLBACK_PAUSE;
 }
 static GLWASM_Result host_resume_once(const GLWASM_HostCall *call,uint64_t *result) {
   if(!call||!call->user||!result)return GLWASM_ERR_INVALID;
@@ -331,13 +332,13 @@ TEST(WastAdapter, HostCallbackPauseUsesResumeContinuationExactlyOnce) {
   GLWASM_Runtime *runtime=parse_and_link(source,&binding,1,&module,&link,&result);
   ASSERT_EQ(result,GLWASM_OK)<<link.reason;
   uint64_t value=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&value),GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&value),step::kPaused);
   EXPECT_EQ(state.initial_calls,1);EXPECT_EQ(state.resume_calls,0);
   GLWASM_Snapshot *snapshot=nullptr;
   EXPECT_EQ(glwasm_runtime_snapshot(runtime,&snapshot),GLWASM_ERR_UNSUPPORTED);
   EXPECT_EQ(snapshot,nullptr);
   int paused=0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime,&value,&paused),GLWASM_OK);
+  EXPECT_EQ(step::resume(runtime,&value,&paused),GLWASM_OK);
   EXPECT_EQ(paused,0);EXPECT_EQ(value,77u);
   EXPECT_EQ(state.initial_calls,1);EXPECT_EQ(state.resume_calls,1);
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
@@ -371,7 +372,7 @@ TEST(WastAdapter, PausedInstanceSnapshotRestoresMemoryAndExecution) {
   ASSERT_EQ(glwasm_runtime_create(module,&source_runtime),GLWASM_OK);
   uint64_t value=0;
   ASSERT_EQ(glwasm_runtime_request_test_pause(source_runtime),GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke_export(source_runtime,"pause",nullptr,0,&value),GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export(source_runtime,"pause",nullptr,0,&value),step::kPaused);
   GLWASM_Snapshot *snapshot=nullptr;
   ASSERT_EQ(glwasm_runtime_snapshot(source_runtime,&snapshot),GLWASM_OK);
   GLWASM_Runtime *restored=nullptr;
@@ -379,15 +380,15 @@ TEST(WastAdapter, PausedInstanceSnapshotRestoresMemoryAndExecution) {
   ASSERT_EQ(glwasm_runtime_set_test_limits(restored,1000,64,0),GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_restore(restored,snapshot),GLWASM_OK);
   int paused=0;
-  EXPECT_EQ(glwasm_runtime_resume(restored,&value,&paused),GLWASM_OK);
+  EXPECT_EQ(step::resume(restored,&value,&paused),GLWASM_OK);
   EXPECT_EQ(paused,0);
-  ASSERT_EQ(glwasm_runtime_invoke_export(restored,"getglobal",nullptr,0,&value),GLWASM_OK);
+  ASSERT_EQ(step::invoke_export(restored,"getglobal",nullptr,0,&value),GLWASM_OK);
   EXPECT_EQ(value,8u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(restored,"load",nullptr,0,&value),GLWASM_OK);
+  ASSERT_EQ(step::invoke_export(restored,"load",nullptr,0,&value),GLWASM_OK);
   EXPECT_EQ(value,99u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(restored,"call",nullptr,0,&value),GLWASM_OK);
+  ASSERT_EQ(step::invoke_export(restored,"call",nullptr,0,&value),GLWASM_OK);
   EXPECT_EQ(value,42u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(restored,"init_dropped",nullptr,0,&value),GLWASM_ERR_GUEST);
+  EXPECT_EQ(step::invoke_export(restored,"init_dropped",nullptr,0,&value),GLWASM_ERR_GUEST);
   glwasm_snapshot_release(snapshot);glwasm_runtime_destroy(restored);
   glwasm_runtime_destroy(source_runtime);glwasm_module_destroy(module);
 }
@@ -510,7 +511,7 @@ TEST(WasmExceptions, FuelAndDepthLimitsBypassCatchAll) {
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   uint64_t result=0;
   ASSERT_EQ(glwasm_runtime_set_test_limits(fuel_runtime,12,64,0),GLWASM_OK);
-  const GLWASM_Result fuel_result=glwasm_runtime_invoke_export(fuel_runtime,
+  const GLWASM_Result fuel_result=step::invoke_export(fuel_runtime,
       "fuel",nullptr,0,&result);
   GLWASM_TestRuntimeFailureInfo fuel_failure{};
   ASSERT_EQ(glwasm_runtime_test_failure_info(fuel_runtime,1,&fuel_failure),
@@ -525,7 +526,7 @@ TEST(WasmExceptions, FuelAndDepthLimitsBypassCatchAll) {
   ASSERT_EQ(glwasm_runtime_create(module,&depth_runtime),GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_set_test_limits(depth_runtime,UINT64_MAX,4,0),
       GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke_export(depth_runtime,"depth",nullptr,0,
+  EXPECT_EQ(step::invoke_export(depth_runtime,"depth",nullptr,0,
       &result),GLWASM_ERR_LIMIT);
   glwasm_runtime_destroy(depth_runtime);glwasm_module_destroy(module);
 }
@@ -543,7 +544,7 @@ TEST(WasmExceptions, ExceptionAllocationLimitBypassesCatchAll) {
   GLWASM_Runtime *runtime=parse_and_link(source,nullptr,0,&module,&link,&status);
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   uint64_t result=0;
-  const GLWASM_Result limit_result=glwasm_runtime_invoke_export(runtime,
+  const GLWASM_Result limit_result=step::invoke_export(runtime,
       "run",nullptr,0,&result);
   EXPECT_EQ(limit_result,GLWASM_ERR_LIMIT);
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
@@ -564,7 +565,7 @@ TEST(WasmExceptions, PropagatesAcrossFramesAndHonorsClausePriority) {
   GLWASM_Runtime *runtime=parse_and_link(source,nullptr,0,&module,&link,&status);
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&result),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&result),GLWASM_OK);
   EXPECT_EQ(result,7u);  // The first matching clause branches to $outer.
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
 }
@@ -592,7 +593,7 @@ TEST(WasmExceptions, ImportedTagsMatchByHostIdentity) {
   GLWASM_Runtime *runtime=parse_and_link(source,imports,2,&module,&link,&status);
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&result),
+  EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&result),
       GLWASM_OK);
   EXPECT_EQ(result,42u);
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
@@ -623,7 +624,7 @@ TEST(WasmExceptions, ImportedTagIdentityRequiresMatchingPayloadSignature) {
   GLWASM_Runtime *runtime=parse_and_link(source,imports,2,&module,&link,&status);
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&result),
+  EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&result),
       GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime),GLWASM_TRAP_NONE);
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
@@ -645,9 +646,9 @@ TEST(WasmExceptions, TransfersTypedPayloadInDeclaredOrder) {
   GLWASM_Runtime *runtime=parse_and_link(source,nullptr,0,&module,&link,&status);
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&result),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&result),GLWASM_OK);
   EXPECT_EQ(result,7u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"wide",nullptr,0,&result),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"wide",nullptr,0,&result),GLWASM_OK);
   EXPECT_EQ(result,9u);
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
 }
@@ -671,9 +672,9 @@ TEST(WasmExceptions, CatchRefPreservesIdentityForThrowRef) {
   GLWASM_Runtime *runtime=parse_and_link(source,nullptr,0,&module,&link,&status);
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&result),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&result),GLWASM_OK);
   EXPECT_EQ(result,19u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"rethrow",nullptr,0,&result),
+  EXPECT_EQ(step::invoke_export(runtime,"rethrow",nullptr,0,&result),
       GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime),GLWASM_TRAP_NONE);
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
@@ -689,10 +690,10 @@ TEST(WasmExceptions, UncaughtAndNullReferenceOutcomesStayDistinct) {
   GLWASM_Runtime *runtime=parse_and_link(source,nullptr,0,&module,&link,&status);
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"uncaught",nullptr,0,&result),
+  EXPECT_EQ(step::invoke_export(runtime,"uncaught",nullptr,0,&result),
       GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime),GLWASM_TRAP_NONE);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"null_ref",nullptr,0,&result),
+  EXPECT_EQ(step::invoke_export(runtime,"null_ref",nullptr,0,&result),
       GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime),GLWASM_TRAP_INVALID_REFERENCE);
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
@@ -713,7 +714,7 @@ TEST(WasmExceptions, CatchAllRefCanBeRethrownAsTheSameLiveValue) {
   GLWASM_Runtime *runtime=parse_and_link(source,nullptr,0,&module,&link,&status);
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&result),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&result),GLWASM_OK);
   EXPECT_EQ(result,31u);
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
 }
@@ -739,10 +740,10 @@ TEST(WastAdapter, MemoryBulkFillPausesAfterAChunkAndResumesRemainingBytesOnce) {
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   const int begins_before=memory.begins;
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&result),GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&result),step::kPaused);
   EXPECT_TRUE(memory.pause.posted);EXPECT_EQ(memory.leases,0);
   int paused=0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_OK);
+  EXPECT_EQ(step::resume(runtime,&result,&paused),GLWASM_OK);
   EXPECT_EQ(paused,0);EXPECT_EQ(memory.leases,0);
   EXPECT_EQ(memory.begins-begins_before,4);
   EXPECT_EQ(memory.bytes[0],42u);EXPECT_EQ(memory.bytes[4095],42u);
@@ -772,10 +773,10 @@ TEST(WastAdapter, TableBulkFillPausesAfterAChunkAndResumesRemainingEntriesOnce) 
   ASSERT_EQ(status,GLWASM_OK)<<link.reason;
   const int begins_before=table.begins;
   const uint64_t args[]={55};uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",args,1,&result),GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export(runtime,"run",args,1,&result),step::kPaused);
   EXPECT_TRUE(table.pause.posted);EXPECT_EQ(table.leases,0);
   int paused=0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_OK);
+  EXPECT_EQ(step::resume(runtime,&result,&paused),GLWASM_OK);
   EXPECT_EQ(paused,0);EXPECT_EQ(table.leases,0);
   EXPECT_EQ(table.begins-begins_before,4);EXPECT_EQ(table.validations,2);
   ASSERT_EQ(table.elements.size(),2048u);
@@ -800,7 +801,7 @@ TEST(WastAdapter, PublicHostAPIHonorsStartFunctionGrant) {
   ASSERT_EQ(glwasm_runtime_create_with_imports(module,nullptr,0,1,&link,
       &runtime),GLWASM_OK)<<link.reason;
   uint64_t value=0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime,"get",nullptr,0,&value),GLWASM_OK);
+  ASSERT_EQ(step::invoke_export(runtime,"get",nullptr,0,&value),GLWASM_OK);
   EXPECT_EQ(value,7u);
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
 }
@@ -820,13 +821,13 @@ TEST(WastAdapter, ImportedMemoryProviderUsesShortRelocationSafeLeases) {
   GLWASM_Runtime *runtime=parse_and_link(source,&binding,1,&module,&link,&result);
   ASSERT_EQ(result,GLWASM_OK)<<link.reason;ASSERT_NE(runtime,nullptr);
   const uint64_t store_args[]={0,UINT32_C(0x12345678)};uint64_t value=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"store",store_args,2,&value),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"store",store_args,2,&value),GLWASM_OK);
   EXPECT_EQ(memory.leases,0);EXPECT_EQ(memory.bytes[0],0x78);
   EXPECT_EQ(memory.bytes[8],'a');EXPECT_EQ(memory.bytes[10],'c');
   const uint64_t load_args[]={0};
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"load",load_args,1,&value),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"load",load_args,1,&value),GLWASM_OK);
   EXPECT_EQ(value,UINT32_C(0x12345678));
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"grow",nullptr,0,&value),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"grow",nullptr,0,&value),GLWASM_OK);
   EXPECT_EQ(value,1u);EXPECT_EQ(memory.bytes.size(),2u*65536u);EXPECT_EQ(memory.leases,0);
   glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
 }
@@ -885,33 +886,33 @@ TEST(WastAdapter, ImportedTableAndGlobalProvidersValidateTypesAndTokens) {
   GLWASM_Runtime *runtime=parse_and_link(source,bindings,2,&module,&link,&result);
   ASSERT_EQ(result,GLWASM_OK)<<link.reason;
   const uint64_t ref_arg[]={55};uint64_t value=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"setref",ref_arg,1,&value),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"setref",ref_arg,1,&value),GLWASM_OK);
   EXPECT_EQ(table.elements[0],55u);EXPECT_EQ(table.leases,0);
   const uint64_t stale_arg[]={99};
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"setref",stale_arg,1,&value),GLWASM_ERR_GUEST);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"fillref",stale_arg,1,&value),GLWASM_ERR_GUEST);
+  EXPECT_EQ(step::invoke_export(runtime,"setref",stale_arg,1,&value),GLWASM_ERR_GUEST);
+  EXPECT_EQ(step::invoke_export(runtime,"fillref",stale_arg,1,&value),GLWASM_ERR_GUEST);
   EXPECT_EQ(table.elements[0],55u);EXPECT_EQ(table.leases,0);
   EXPECT_EQ(table.elements[1],0u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"isnull",nullptr,0,&value),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"isnull",nullptr,0,&value),GLWASM_OK);
   EXPECT_EQ(value,0u);
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE),GLWASM_OK);
   const uint64_t global_arg[]={42};
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"setglobal",global_arg,1,&value),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"setglobal",global_arg,1,&value),GLWASM_OK);
   EXPECT_EQ(global_value,42u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"getglobal",nullptr,0,&value),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"getglobal",nullptr,0,&value),GLWASM_OK);
   EXPECT_EQ(value,42u);
   const uint64_t negative_global_arg[]={UINT32_MAX};
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"setglobal",
+  EXPECT_EQ(step::invoke_export(runtime,"setglobal",
       negative_global_arg,1,&value),GLWASM_OK);
   EXPECT_EQ(global_value,UINT32_MAX);
   global_value=84;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"getglobal",nullptr,0,&value),GLWASM_OK);
+  EXPECT_EQ(step::invoke_export(runtime,"getglobal",nullptr,0,&value),GLWASM_OK);
   EXPECT_EQ(value,84u);
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_INTERPRETER),GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_request_test_pause(runtime),GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"isnull",nullptr,0,&value),GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export(runtime,"isnull",nullptr,0,&value),step::kPaused);
   GLWASM_Snapshot *unsupported_snapshot=nullptr;
   EXPECT_EQ(glwasm_runtime_snapshot(runtime,&unsupported_snapshot),GLWASM_ERR_UNSUPPORTED);
   EXPECT_EQ(unsupported_snapshot,nullptr);
@@ -989,7 +990,7 @@ TEST(WastAdapter, PublicHostAPIRequiresExplicitVersionedImportGrant) {
       &link_error,&linked),GLWASM_OK);
   const uint64_t arguments[]={40,2};
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke(linked,0,arguments,2,&result),GLWASM_OK);
+  EXPECT_EQ(step::invoke(linked,0,arguments,2,&result),GLWASM_OK);
   EXPECT_EQ(result,UINT64_C(42));
   glwasm_runtime_destroy(linked);
   glwasm_module_destroy(module);
@@ -1008,6 +1009,78 @@ TEST(WastAdapter, PublicHostAPIRequiresExplicitVersionedImportGrant) {
   EXPECT_EQ(link_error.module,std::string("tang.v2"));
   ASSERT_EQ(runtime,nullptr);
   glwasm_module_destroy(module);
+}
+
+TEST(WastAdapter, PauseIsReportedAsRuntimeCoresOutcome) {
+  HostPauseFixture state;
+  const GLWASM_HostImport binding={.module="host.v1",.field="step",
+      .function=host_pause_once,.resume=host_resume_once,.user=&state,
+      .kind=GLWASM_HOST_IMPORT_FUNCTION,.resource={},
+      .function_results=nullptr,.resume_results=nullptr,
+      .parameters=nullptr,.parameter_count=0,.results=kHostI32,.result_count=1};
+  const std::string source="(module (import \"host.v1\" \"step\" (func $step (result i32)))"
+      " (func (export \"run\") (result i32) (call $step))"
+      " (func (export \"trap\") (unreachable)))";
+  GLWASM_Module *module=nullptr;GLWASM_LinkError link{};GLWASM_Result status;
+  GLWASM_Runtime *runtime=parse_and_link(source,&binding,1,&module,&link,&status);
+  ASSERT_EQ(status,GLWASM_OK)<<link.reason;
+  uint64_t value=123;
+  /* The outcome is required: without it nothing runs. */
+  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&value,nullptr),
+      GLWASM_ERR_INVALID);
+  EXPECT_EQ(state.initial_calls,0);
+  /* An error writes no outcome. */
+  GRCORE_Outcome outcome=GRCORE_OUTCOME_PAUSED;
+  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"trap",nullptr,0,&value,&outcome),
+      GLWASM_ERR_GUEST);
+  EXPECT_EQ(outcome,GRCORE_OUTCOME_PAUSED);
+  outcome=GRCORE_OUTCOME_FINISHED;
+  value=123;
+  ASSERT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&value,&outcome),
+      GLWASM_OK);
+  ASSERT_EQ(outcome,GRCORE_OUTCOME_PAUSED);
+  EXPECT_EQ(grcore_context_state(glwasm_runtime_context(runtime)),
+      GRCORE_CONTEXT_PAUSED);
+  EXPECT_EQ(glwasm_runtime_resume(runtime,&value,nullptr),GLWASM_ERR_INVALID);
+  ASSERT_EQ(glwasm_runtime_resume(runtime,&value,&outcome),GLWASM_OK);
+  EXPECT_EQ(outcome,GRCORE_OUTCOME_FINISHED);
+  EXPECT_EQ(value,77u);
+  glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
+}
+
+TEST(WastAdapter, PauseInAStartFunctionLeavesTheInstanceToBeResumed) {
+  HostPauseFixture state;
+  const GLWASM_HostImport binding={.module="host.v1",.field="step",
+      .function=host_pause_once,.resume=host_resume_once,.user=&state,
+      .kind=GLWASM_HOST_IMPORT_FUNCTION,.resource={},
+      .function_results=nullptr,.resume_results=nullptr,
+      .parameters=nullptr,.parameter_count=0,.results=kHostI32,.result_count=1};
+  const std::string source="(module (import \"host.v1\" \"step\" (func $step (result i32)))"
+      " (global $g (mut i32) (i32.const 0))"
+      " (func $start (call $step) (global.set $g)) (start $start)"
+      " (func (export \"get\") (result i32) (global.get $g)))";
+  GLWASM_Module *module=nullptr;GLWASM_ParseError parse_error{};
+  ASSERT_EQ(glwasm_wat_module_parse(
+      reinterpret_cast<const uint8_t *>(source.data()),source.size(),nullptr,
+      nullptr,&parse_error,&module),GLWASM_OK)<<parse_error.message;
+  GLWASM_Store *store=nullptr;
+  ASSERT_EQ(glwasm_store_create(nullptr,&store),GLWASM_OK);
+  GLWASM_InstantiateError error{};
+  GLWASM_Runtime *runtime=nullptr;
+  GRCORE_Outcome outcome=GRCORE_OUTCOME_FINISHED;
+  ASSERT_EQ(glwasm_store_instantiate(store,module,&binding,1,1,&error,&runtime,
+      &outcome),GLWASM_OK);
+  ASSERT_EQ(outcome,GRCORE_OUTCOME_PAUSED);
+  ASSERT_NE(runtime,nullptr);
+  uint32_t count=0;
+  ASSERT_EQ(glwasm_runtime_resume_results(runtime,nullptr,&count,&outcome),
+      GLWASM_OK);
+  EXPECT_EQ(outcome,GRCORE_OUTCOME_FINISHED);
+  EXPECT_EQ(state.resume_calls,1);
+  uint64_t value=0;
+  EXPECT_EQ(step::invoke_export(runtime,"get",nullptr,0,&value),GLWASM_OK);
+  EXPECT_EQ(value,77u);
+  glwasm_store_destroy(store);glwasm_module_destroy(module);
 }
 
 int main(int argc, char ** argv) {

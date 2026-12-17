@@ -27,6 +27,7 @@
 #include "module_internal.h"
 #include "runtime/runtime.h"
 #include "wast_values.h"
+#include "step.h"
 #include <gtest/gtest.h>
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<valgrind/valgrind.h>)
@@ -437,7 +438,7 @@ InstantiateOutcome instantiate(GLWASM_Store *store, GLWASM_Module *module,
   }
   GLWASM_InstantiateError error{};
   GLWASM_Runtime *runtime = nullptr;
-  const GLWASM_Result created = glwasm_store_instantiate(store, module,
+  const GLWASM_Result created = step::instantiate(store, module,
       imports.data(), imports.size(), 1, &error, &runtime);
   if (created == GLWASM_ERR_LINK)
     return {InstantiateStatus::Unlinkable,
@@ -656,20 +657,20 @@ InvokeOutcome invoke(Instance &instance, uint32_t function,
   outcome.results.assign(type.nresults, 0);
   uint32_t count = type.nresults;
   if (diff) (void)glwasm_store_set_fuel(diff->store(), diff->next_allowance());
-  GLWASM_Result result = glwasm_runtime_invoke_results(instance.runtime,
+  GLWASM_Result result = step::invoke_results(instance.runtime,
       function, args.data(), static_cast<uint32_t>(args.size()),
       outcome.results.data(), &count);
   if (diff) {
     /* One stop per invocation: record it, lift the allowance, finish. */
     *stop = "ran to the end";
-    if (result == GLWASM_ERR_PAUSED) {
+    if (result == step::kPaused) {
       *stop = diff->record();
       (void)glwasm_store_set_fuel(diff->store(), UINT64_MAX);
       int paused = 0;
       count = type.nresults;
-      result = glwasm_runtime_resume_results(instance.runtime,
+      result = step::resume_results(instance.runtime,
           outcome.results.data(), &count, &paused);
-      if (result == GLWASM_OK && paused) result = GLWASM_ERR_PAUSED;
+      if (result == GLWASM_OK && paused) result = step::kPaused;
     }
     (void)glwasm_store_set_fuel(diff->store(), UINT64_MAX);
   }
@@ -1062,7 +1063,7 @@ class ScriptRun {
     auto spectest = std::make_unique<Instance>();
     GLWASM_InstantiateError error{};
     if (decode_module_form(form, tier_, &spectest->module, &why) != GLWASM_OK ||
-        glwasm_store_instantiate(store_, spectest->module, host.data(),
+        step::instantiate(store_, spectest->module, host.data(),
             host.size(), 1, &error, &spectest->runtime) != GLWASM_OK ||
         glwasm_runtime_test_reset_observed_functions(spectest->runtime) !=
             GLWASM_OK) {

@@ -52,8 +52,8 @@ const char * glwasm_result_string(GLWASM_Result result) {
       return "Validation failed";
     case GLWASM_ERR_GUEST:
       return "Guest execution trapped";
-    case GLWASM_ERR_PAUSED:
-      return "Guest paused";
+    case GLWASM_CALLBACK_PAUSE:
+      return "Host callback asked to pause";
     case GLWASM_ERR_LINK:
       return "Import link failed";
     case GLWASM_ERR_SUSPENDED:

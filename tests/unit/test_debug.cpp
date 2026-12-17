@@ -16,6 +16,7 @@
 
 #include "module_internal.h"
 #include "runtime/runtime.h"
+#include "step.h"
 
 #include <gtest/gtest.h>
 
@@ -324,12 +325,12 @@ bool run_debug_poll_sequence(GLWASM_Module *module,GLWASM_TestJitMode mode,
 
   const uint64_t stack_moves_before=grcore_stack_move_count(stack);
   uint64_t arguments[]={20,22};
-  GLWASM_Result status=glwasm_runtime_invoke(runtime,entry_function,arguments,
+  GLWASM_Result status=step::invoke(runtime,entry_function,arguments,
       2,result);
 #ifdef GLWASM_DEBUG_RELOCATE
   unsigned probe_moves=0;
 #endif
-  while(status==GLWASM_ERR_PAUSED){
+  while(status==step::kPaused){
 #ifdef GLWASM_DEBUG_RELOCATE
     void *probe_before=probe;
 #endif
@@ -388,7 +389,7 @@ bool run_debug_poll_sequence(GLWASM_Module *module,GLWASM_TestJitMode mode,
     snapshots->push_back(std::move(snapshot));
     if(grdbg_debugger_continue(debugger)!=GRDBG_OK)break;
     int paused=0;
-    status=glwasm_runtime_resume(runtime,result,&paused);
+    status=step::resume(runtime,result,&paused);
     if(status==GLWASM_OK&&paused)status=GLWASM_ERR_INTERNAL;
   }
   const bool complete=status==GLWASM_OK&&
@@ -434,8 +435,8 @@ TEST(WasmDebug, StopsAtNamedInstructionAndInspectsLocalsAndOperandStack) {
   ASSERT_EQ(grdbg_debugger_set_instruction_breakpoints(debugger,"demo",
       identity,1,&breakpoint),GRDBG_OK);
   uint64_t arguments[]={20,22},result=0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime,0,arguments,2,&result),
-      GLWASM_ERR_PAUSED);
+  ASSERT_EQ(step::invoke(runtime,0,arguments,2,&result),
+      step::kPaused);
 
   GRDBG_Stop stop{};
   ASSERT_EQ(grdbg_debugger_stopped(debugger,&stop),GRDBG_OK);
@@ -568,14 +569,14 @@ TEST(WasmDebug, StopsAtNamedInstructionAndInspectsLocalsAndOperandStack) {
 
   ASSERT_EQ(grdbg_debugger_step(debugger,GRDBG_STEP_INSTRUCTION),GRDBG_OK);
   int paused=0;
-  ASSERT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_ERR_PAUSED);
+  ASSERT_EQ(step::resume(runtime,&result,&paused),step::kPaused);
   EXPECT_TRUE(paused);
   ASSERT_EQ(grdbg_debugger_frame(debugger,0,&frame),GRDBG_OK);
   ASSERT_EQ(grdbg_debugger_frame_identity(debugger,0,&frame_info),GRDBG_OK);
   EXPECT_EQ(frame_info.offset,module->funcs[0].translated->offsets[2]);
 
   ASSERT_EQ(grdbg_debugger_continue(debugger),GRDBG_OK);
-  ASSERT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_OK);
+  ASSERT_EQ(step::resume(runtime,&result,&paused),GLWASM_OK);
   EXPECT_EQ(result,42u);
 
   glwasm_runtime_destroy(runtime);
@@ -645,8 +646,8 @@ TEST(WasmDebug, UnnamedModuleShowsImportedAndDefinedGlobalsAndEveryMemory) {
   ASSERT_EQ(grdbg_debugger_set_instruction_breakpoints(debugger,"wasm",
       identity,1,&breakpoint),GRDBG_OK);
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&result),
-      GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&result),
+      step::kPaused);
   GRDBG_Frame frame{};
   ASSERT_EQ(grdbg_debugger_frame(debugger,0,&frame),GRDBG_OK);
   EXPECT_STREQ(frame.file,"wasm");
@@ -686,7 +687,7 @@ TEST(WasmDebug, UnnamedModuleShowsImportedAndDefinedGlobalsAndEveryMemory) {
   EXPECT_EQ(memory1.size_bytes,131072u);
   ASSERT_EQ(grdbg_debugger_continue(debugger),GRDBG_OK);
   int paused=0;
-  ASSERT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_OK);
+  ASSERT_EQ(step::resume(runtime,&result,&paused),GLWASM_OK);
   EXPECT_FALSE(paused);
   EXPECT_EQ(result,29u);
   uint8_t byte=0;
@@ -805,8 +806,8 @@ TEST(WasmDebug, ImportedMutableGlobalInspectionObservesHostMutation) {
   ASSERT_EQ(grdbg_debugger_set_instruction_breakpoints(debugger,"wasm",
       &identity,1,&breakpoint),GRDBG_OK);
   uint64_t result=0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime,"read",nullptr,0,&result),
-      GLWASM_ERR_PAUSED);
+  ASSERT_EQ(step::invoke_export(runtime,"read",nullptr,0,&result),
+      step::kPaused);
   GRDBG_Variable before{};
   ASSERT_EQ(grdbg_debugger_variable(debugger,0,2,0,&before),GRDBG_OK);
   const std::string old_value=before.text;
@@ -816,7 +817,7 @@ TEST(WasmDebug, ImportedMutableGlobalInspectionObservesHostMutation) {
   EXPECT_NE(after.text,old_value);
   ASSERT_EQ(grdbg_debugger_continue(debugger),GRDBG_OK);
   int paused=0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_OK);
+  EXPECT_EQ(step::resume(runtime,&result,&paused),GLWASM_OK);
   EXPECT_EQ(result,29u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -848,7 +849,7 @@ TEST(WasmDebug, TerminalOffsetIsNotAnExecutableInstructionBreakpoint) {
       &terminal,1,&breakpoint),GRDBG_OK);
   const uint64_t arguments[]={20,22};
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime,0,arguments,2,&result),GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime,0,arguments,2,&result),GLWASM_OK);
   EXPECT_EQ(result,42u);
   glwasm_runtime_destroy(runtime);
   glwasm_module_destroy(module);
@@ -888,7 +889,7 @@ TEST(WasmDebug, EqualOffsetsInDifferentFunctionsDoNotAlias) {
   ASSERT_EQ(grdbg_debugger_set_instruction_breakpoints(debugger,"wasm",
       &breakpoint_identity,1,&breakpoint),GRDBG_OK);
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime,1,nullptr,0,&result),GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime,1,nullptr,0,&result),GLWASM_OK);
   EXPECT_EQ(result,2u);
   EXPECT_EQ(function0|1u,function1);
   glwasm_runtime_destroy(runtime);
@@ -937,13 +938,13 @@ TEST(WasmDebug, DapRejectsMemoryReferenceFromThePreviousStop) {
   GRDBG_Dap *dap=nullptr;
   ASSERT_EQ(grdbg_dap_create(debugger,transport,nullptr,&dap),GRDBG_OK);
   uint64_t arguments[]={20,22},result=0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime,0,arguments,2,&result),
-      GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke(runtime,0,arguments,2,&result),
+      step::kPaused);
   GRDBG_ServeResult serve=GRDBG_SERVE_DETACH;
   ASSERT_EQ(grdbg_dap_serve(dap,&serve),GRDBG_OK);
   ASSERT_EQ(serve,GRDBG_SERVE_RESUME);
   int paused=0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::resume(runtime,&result,&paused),step::kPaused);
   EXPECT_TRUE(paused);
   ASSERT_EQ(grdbg_dap_serve(dap,&serve),GRDBG_OK);
   EXPECT_EQ(serve,GRDBG_SERVE_DETACH);
@@ -989,11 +990,11 @@ TEST(WasmDebug, FunctionStepInOutAndOverFollowGuestFrames) {
   ASSERT_EQ(grdbg_debugger_attach(context,nullptr,&debugger),GRDBG_OK);
   ASSERT_EQ(grdbg_debugger_request_pause(debugger),GRDBG_OK);
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&result),
-      GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&result),
+      step::kPaused);
   ASSERT_EQ(grdbg_debugger_step(debugger,GRDBG_STEP_IN),GRDBG_OK);
   int paused=0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::resume(runtime,&result,&paused),step::kPaused);
   EXPECT_TRUE(paused);
   GRDBG_FrameIdentity identity=GRDBG_FRAME_IDENTITY_INIT;
   ASSERT_EQ(grdbg_debugger_frame_identity(debugger,0,&identity),GRDBG_OK);
@@ -1004,7 +1005,7 @@ TEST(WasmDebug, FunctionStepInOutAndOverFollowGuestFrames) {
   EXPECT_EQ(frames,2u);
 
   ASSERT_EQ(grdbg_debugger_step(debugger,GRDBG_STEP_OUT),GRDBG_OK);
-  EXPECT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::resume(runtime,&result,&paused),step::kPaused);
   EXPECT_TRUE(paused);
   identity=GRDBG_FRAME_IDENTITY_INIT;
   ASSERT_EQ(grdbg_debugger_frame_identity(debugger,0,&identity),GRDBG_OK);
@@ -1014,13 +1015,13 @@ TEST(WasmDebug, FunctionStepInOutAndOverFollowGuestFrames) {
 
   ASSERT_EQ(grdbg_debugger_step(debugger,GRDBG_STEP_OVER_INSTRUCTION),
       GRDBG_OK);
-  EXPECT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::resume(runtime,&result,&paused),step::kPaused);
   EXPECT_TRUE(paused);
   identity=GRDBG_FRAME_IDENTITY_INIT;
   ASSERT_EQ(grdbg_debugger_frame_identity(debugger,0,&identity),GRDBG_OK);
   EXPECT_EQ((uint32_t)identity.function,1u);
   ASSERT_EQ(grdbg_debugger_continue(debugger),GRDBG_OK);
-  EXPECT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_OK);
+  EXPECT_EQ(step::resume(runtime,&result,&paused),GLWASM_OK);
   EXPECT_FALSE(paused);
   EXPECT_EQ(result,42u);
   glwasm_runtime_destroy(runtime);
@@ -1064,8 +1065,8 @@ TEST(WasmDebug, ImportedMemoryInspectionBalancesEveryLease) {
   ASSERT_EQ(grdbg_debugger_set_instruction_breakpoints(debugger,"wasm",
       &identity,1,&breakpoint),GRDBG_OK);
   uint64_t result=0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime,"read",nullptr,0,&result),
-      GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export(runtime,"read",nullptr,0,&result),
+      step::kPaused);
   EXPECT_EQ(state.leases,0u);
 
   size_t count=0;
@@ -1100,7 +1101,7 @@ TEST(WasmDebug, ImportedMemoryInspectionBalancesEveryLease) {
   state.fail_begin=false;
   ASSERT_EQ(grdbg_debugger_continue(debugger),GRDBG_OK);
   int paused=0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime,&result,&paused),GLWASM_OK);
+  EXPECT_EQ(step::resume(runtime,&result,&paused),GLWASM_OK);
   EXPECT_FALSE(paused);
   EXPECT_EQ(state.leases,0u);
   glwasm_runtime_destroy(runtime);

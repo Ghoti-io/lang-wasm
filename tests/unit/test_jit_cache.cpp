@@ -7,6 +7,7 @@
 #include "../../src/module_internal.h"
 #include "../../src/runtime/runtime.h"
 #include "../../src/runtime/runtime_layout.h"
+#include "step.h"
 
 #include <ghoti.io/runtime-core/a/code.h>
 #include <ghoti.io/runtime-core/a/code_pages.h>
@@ -57,7 +58,7 @@ struct JitHostPauseState { uint32_t initial = 0; uint32_t resumes = 0; };
 GLWASM_Result jit_test_host_pause(const GLWASM_HostCall *call, uint64_t *) {
   if (!call || !call->user) return GLWASM_ERR_INTERNAL;
   ++static_cast<JitHostPauseState *>(call->user)->initial;
-  return GLWASM_ERR_PAUSED;
+  return GLWASM_CALLBACK_PAUSE;
 }
 GLWASM_Result jit_test_host_resume(const GLWASM_HostCall *call,
     uint64_t *result) {
@@ -88,7 +89,7 @@ GLWASM_Result jit_test_host_multi_pause(const GLWASM_HostCall *call,
   if (!call || !call->user || call->result_count != 2)
     return GLWASM_ERR_INTERNAL;
   ++static_cast<JitHostMultiPauseState *>(call->user)->initial;
-  return GLWASM_ERR_PAUSED;
+  return GLWASM_CALLBACK_PAUSE;
 }
 GLWASM_Result jit_test_host_multi_resume(const GLWASM_HostCall *call,
     uint64_t *results) {
@@ -283,9 +284,9 @@ TEST(JitCache, ModuleProviderAndCacheOutliveEitherIndependentRuntime) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(second,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke(first, 0, args, 2, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(first, 0, args, 2, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
-  ASSERT_EQ(glwasm_runtime_invoke(second, 0, args, 2, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(second, 0, args, 2, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(first, 0, &stats), GLWASM_OK);
@@ -298,7 +299,7 @@ TEST(JitCache, ModuleProviderAndCacheOutliveEitherIndependentRuntime) {
   ASSERT_GT(grcore_code_pages_in_use(shared_pages), 0u);
   glwasm_runtime_destroy(first);
   EXPECT_EQ(module->jit_cache, shared_cache);
-  ASSERT_EQ(glwasm_runtime_invoke(second, 0, args, 2, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(second, 0, args, 2, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   glwasm_runtime_destroy(second);
   glwasm_module_destroy(module);
@@ -337,7 +338,7 @@ TEST(JitCache, ConcurrentInstancesPublishOneArtifactAndKeepIndependentRuntimes) 
     while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
     if (created[index] == GLWASM_OK) {
       const uint64_t args[] = {20u + index, 22u};
-      results[index] = glwasm_runtime_invoke(runtimes[index], 0, args, 2,
+      results[index] = step::invoke(runtimes[index], 0, args, 2,
           &outputs[index]);
       glwasm_runtime_destroy(runtimes[index]);
       runtimes[index] = nullptr;
@@ -393,7 +394,7 @@ TEST(JitCache, CodeBudgetRefusalReleasesTemporaryPagesAndIsStable) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t args[] = {20, 22};
   uint64_t output = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, args, 2, &output),
+  EXPECT_EQ(step::invoke(runtime, 0, args, 2, &output),
       GLWASM_ERR_LIMIT);
   GLWASM_JitCacheStats stats{};
   ASSERT_TRUE(glwasm_jit_cache_stats(module->jit_cache, 0, &stats));
@@ -401,7 +402,7 @@ TEST(JitCache, CodeBudgetRefusalReleasesTemporaryPagesAndIsStable) {
   EXPECT_EQ(stats.compile_successes, 0u);
   EXPECT_EQ(stats.refusal_counts[GLWASM_JIT_REFUSAL_RESOURCE_LIMIT], 1u);
   EXPECT_EQ(grcore_code_pages_in_use(pages), 0u);
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, args, 2, &output),
+  EXPECT_EQ(step::invoke(runtime, 0, args, 2, &output),
       GLWASM_ERR_LIMIT);
   ASSERT_TRUE(glwasm_jit_cache_stats(module->jit_cache, 0, &stats));
   EXPECT_EQ(stats.compile_attempts, 1u);
@@ -428,7 +429,7 @@ TEST(JitCache, RuntimePinsModuleAfterCallerReleasesModuleHandle) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -462,28 +463,28 @@ TEST(JitCache, InterpreterImplementsValidatedIntegerAndFloatNumericFamilies) {
       GLWASM_TEST_JIT_INTERPRETER), GLWASM_OK);
   uint64_t args[] = {UINT32_C(0xfffffff8), 3};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "rem", args, 2, &result),
+  ASSERT_EQ(step::invoke_export(runtime, "rem", args, 2, &result),
       GLWASM_OK);
   EXPECT_EQ(static_cast<uint32_t>(result), UINT32_C(0xfffffffe));
   args[0] = UINT64_C(0x8000000000000001); args[1] = 1;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "rot", args, 2, &result),
+  ASSERT_EQ(step::invoke_export(runtime, "rot", args, 2, &result),
       GLWASM_OK);
   EXPECT_EQ(result, UINT64_C(0x0000000000000003));
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "nan_ne", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "nan_ne", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 1u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "nearest", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "nearest", nullptr, 0,
       &result), GLWASM_OK);
   double nearest = 0;
   std::memcpy(&nearest, &result, sizeof(nearest));
   EXPECT_EQ(nearest, 2.0);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "sat", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "sat", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 0u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "trunc_trap", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "trunc_trap", nullptr, 0,
       &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_INVALID_CONVERSION);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "div_overflow", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "div_overflow", nullptr, 0,
       &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_INTEGER_OVERFLOW);
   glwasm_runtime_destroy(runtime);
@@ -505,15 +506,15 @@ TEST(JitCache, InterpreterCarriesMultiValueAcrossCallsTailCallsPauseAndSnapshot)
       GLWASM_TEST_JIT_INTERPRETER), GLWASM_OK);
   uint64_t results[2] = {};
   uint32_t too_small = 1;
-  EXPECT_EQ(glwasm_runtime_invoke_export_results(runtime, "call", nullptr, 0,
+  EXPECT_EQ(step::invoke_export_results(runtime, "call", nullptr, 0,
       results, &too_small), GLWASM_ERR_LIMIT);
   EXPECT_EQ(too_small, 2u);
   uint32_t count = 2;
-  ASSERT_EQ(glwasm_runtime_invoke_export_results(runtime, "call", nullptr, 0,
+  ASSERT_EQ(step::invoke_export_results(runtime, "call", nullptr, 0,
       results, &count), GLWASM_OK);
   EXPECT_EQ(count, 2u); EXPECT_EQ(results[0], 7u); EXPECT_EQ(results[1], 99u);
   count = 2;
-  GLWASM_Result tail_result = glwasm_runtime_invoke_export_results(runtime,
+  GLWASM_Result tail_result = step::invoke_export_results(runtime,
       "tail", nullptr, 0, results, &count);
   if (tail_result != GLWASM_OK) {
     GLWASM_TestRuntimeFailureInfo failure{};
@@ -533,7 +534,7 @@ TEST(JitCache, InterpreterCarriesMultiValueAcrossCallsTailCallsPauseAndSnapshot)
   EXPECT_EQ(tail_result, GLWASM_OK);
   EXPECT_EQ(count, 2u); EXPECT_EQ(results[0], 7u); EXPECT_EQ(results[1], 99u);
   uint64_t scalar = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "call", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "call", nullptr, 0,
       &scalar), GLWASM_ERR_UNSUPPORTED);
   GLWASM_Snapshot *snapshot = nullptr;
   GLWASM_Runtime *restored = nullptr;
@@ -541,11 +542,11 @@ TEST(JitCache, InterpreterCarriesMultiValueAcrossCallsTailCallsPauseAndSnapshot)
     ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
         GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
     count = 2;
-    ASSERT_EQ(glwasm_runtime_invoke_export_results(runtime, "call", nullptr, 0,
+    ASSERT_EQ(step::invoke_export_results(runtime, "call", nullptr, 0,
         results, &count), GLWASM_OK);
     EXPECT_EQ(count, 2u); EXPECT_EQ(results[0], 7u); EXPECT_EQ(results[1], 99u);
     count = 2;
-    GLWASM_Result compiled_tail_result = glwasm_runtime_invoke_export_results(
+    GLWASM_Result compiled_tail_result = step::invoke_export_results(
         runtime, "tail", nullptr, 0, results, &count);
     if (compiled_tail_result != GLWASM_OK) {
       GLWASM_TestRuntimeFailureInfo failure{};
@@ -574,13 +575,13 @@ TEST(JitCache, InterpreterCarriesMultiValueAcrossCallsTailCallsPauseAndSnapshot)
 
     ASSERT_EQ(glwasm_runtime_request_test_pause(runtime), GLWASM_OK);
     count = 2;
-    EXPECT_EQ(glwasm_runtime_invoke_export_results(runtime, "call", nullptr, 0,
-        results, &count), GLWASM_ERR_PAUSED);
+    EXPECT_EQ(step::invoke_export_results(runtime, "call", nullptr, 0,
+        results, &count), step::kPaused);
     ASSERT_EQ(glwasm_runtime_snapshot(runtime, &snapshot), GLWASM_OK);
     ASSERT_EQ(glwasm_runtime_create(module, &restored), GLWASM_OK);
     ASSERT_EQ(glwasm_runtime_restore(restored, snapshot), GLWASM_OK);
     count = 2; int paused = 0;
-    GLWASM_Result resume_result = glwasm_runtime_resume_results(restored,
+    GLWASM_Result resume_result = step::resume_results(restored,
         results, &count, &paused);
     if (resume_result != GLWASM_OK) {
       GLWASM_TestRuntimeFailureInfo failure{};
@@ -630,7 +631,7 @@ TEST(JitCache, HostBoundarySupportsMultiValueResultSlices) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t results[2] = {}; uint32_t count = 2;
-  ASSERT_EQ(glwasm_runtime_invoke_export_results(runtime, "run", nullptr, 0,
+  ASSERT_EQ(step::invoke_export_results(runtime, "run", nullptr, 0,
       results, &count), GLWASM_OK);
   EXPECT_EQ(calls, 1u); EXPECT_EQ(count, 2u);
   EXPECT_EQ(results[0], 31u);
@@ -643,7 +644,7 @@ TEST(JitCache, HostBoundarySupportsMultiValueResultSlices) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_INTERPRETER), GLWASM_OK);
   count = 2;
-  ASSERT_EQ(glwasm_runtime_invoke_export_results(runtime, "tail", nullptr, 0,
+  ASSERT_EQ(step::invoke_export_results(runtime, "tail", nullptr, 0,
       results, &count), GLWASM_OK);
   EXPECT_EQ(calls, 2u); EXPECT_EQ(count, 2u);
   EXPECT_EQ(results[0], 31u);
@@ -657,11 +658,11 @@ TEST(JitCache, HostBoundarySupportsMultiValueResultSlices) {
   ASSERT_EQ(glwasm_runtime_create_with_imports(module, &binding, 1, 0,
       nullptr, &runtime), GLWASM_OK);
   count = 2;
-  EXPECT_EQ(glwasm_runtime_invoke_export_results(runtime, "run", nullptr, 0,
-      results, &count), GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export_results(runtime, "run", nullptr, 0,
+      results, &count), step::kPaused);
   EXPECT_EQ(pause_state.initial, 1u);
   int paused = 0;
-  ASSERT_EQ(glwasm_runtime_resume_results(runtime, results, &count, &paused),
+  ASSERT_EQ(step::resume_results(runtime, results, &count, &paused),
       GLWASM_OK);
   EXPECT_EQ(paused, 0); EXPECT_EQ(pause_state.initial, 1u);
   EXPECT_EQ(pause_state.resumes, 1u);
@@ -698,7 +699,7 @@ TEST(JitCache, NestedBoundaryReturnsMultiValueSlices) {
   ASSERT_EQ(grcore_engine_register(context, &external_caller, &caller),
       GRCORE_OK);
   uint64_t results[2] = {}; uint32_t count = 2;
-  ASSERT_EQ(glwasm_runtime_invoke_nested_results(runtime, context, caller,
+  ASSERT_EQ(step::invoke_nested_results(runtime, context, caller,
       0x9912, "pair", nullptr, 0, results, &count), GLWASM_OK);
   EXPECT_EQ(count, 2u); EXPECT_EQ(results[0], 17u); EXPECT_EQ(results[1], 29u);
   ASSERT_EQ(glwasm_runtime_unbind_boundary_context(runtime), GLWASM_OK);
@@ -726,7 +727,7 @@ TEST(JitCache, RequiredTierEntersRegisteredCompiledCode) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t args[] = {20, 22};
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, args, 2, &result), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 0, args, 2, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -762,7 +763,7 @@ TEST(JitCache, ModulePolicySelectsBaselineOrHostSupportedCpuFeatures) {
     ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
         GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
     uint64_t result = 0;
-    ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, input, 1, &result), GLWASM_OK);
+    ASSERT_EQ(step::invoke(runtime, 0, input, 1, &result), GLWASM_OK);
     EXPECT_EQ(result, 16u);
     GLWASM_JitCacheStats stats{};
     ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -833,7 +834,7 @@ TEST(JitCache, RequiredTierCompilesReturnAndSkipsUnreachableTail) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t argument[] = {27};
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, argument, 1, &result),
+  EXPECT_EQ(step::invoke(runtime, 0, argument, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, 27u);
   GLWASM_JitCacheStats stats{};
@@ -857,10 +858,10 @@ TEST(JitCache, RequiredTierPauseAndFuelUnwindRebuildExactPreInstructionState) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_request_test_pause(runtime), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result),
-      GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &result),
+      step::kPaused);
   int paused = 0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime, &result, &paused), GLWASM_OK);
+  EXPECT_EQ(step::resume(runtime, &result, &paused), GLWASM_OK);
   EXPECT_EQ(paused, 0);
   EXPECT_EQ(result, 42u);
   EXPECT_EQ(glwasm_runtime_test_fuel_used(runtime), 4u);
@@ -877,7 +878,7 @@ TEST(JitCache, RequiredTierPauseAndFuelUnwindRebuildExactPreInstructionState) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_set_test_limits(runtime, 0, 64, 0), GLWASM_OK);
-  const GLWASM_Result limit_result = glwasm_runtime_invoke(runtime, 0,
+  const GLWASM_Result limit_result = step::invoke(runtime, 0,
       nullptr, 0, &result);
   GLWASM_TestRuntimeFailureInfo limit_failure{};
   ASSERT_EQ(glwasm_runtime_test_failure_info(runtime, 0, &limit_failure),
@@ -908,10 +909,10 @@ TEST(JitCache, RequiredTierCompilesIntegerWidthConversions) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
   const uint64_t wide[] = {UINT64_C(0x100000005)};
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, wide, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, wide, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 5u);
   const uint64_t negative[] = {UINT32_MAX};
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, negative, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, negative, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, UINT64_MAX);
   GLWASM_JitCacheStats wrap_stats{}, extend_stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &wrap_stats), GLWASM_OK);
@@ -941,26 +942,26 @@ TEST(JitCache, RequiredTierCompilesGuardedDivisionAndResumesExactTraps) {
   uint64_t result = 0;
   uint64_t interpreted = 0;
   const uint64_t ordinary[] = {static_cast<uint64_t>(static_cast<int64_t>(-27)), 4};
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, ordinary, 2, &result), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 0, ordinary, 2, &interpreted), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, ordinary, 2, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(interpreter, 0, ordinary, 2, &interpreted), GLWASM_OK);
   EXPECT_EQ(result, interpreted);
   EXPECT_EQ(result, static_cast<uint32_t>(-6));
   const uint64_t zero[] = {7, 0};
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, zero, 2, &result), GLWASM_ERR_GUEST);
+  EXPECT_EQ(step::invoke(runtime, 0, zero, 2, &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_DIVIDE_BY_ZERO);
-  EXPECT_EQ(glwasm_runtime_invoke(interpreter, 0, zero, 2, &interpreted), GLWASM_ERR_GUEST);
+  EXPECT_EQ(step::invoke(interpreter, 0, zero, 2, &interpreted), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(interpreter), GLWASM_TRAP_DIVIDE_BY_ZERO);
   const uint64_t overflow[] = {UINT32_C(0x80000000), UINT32_MAX};
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, overflow, 2, &result), GLWASM_ERR_GUEST);
+  EXPECT_EQ(step::invoke(runtime, 0, overflow, 2, &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_INTEGER_OVERFLOW);
-  EXPECT_EQ(glwasm_runtime_invoke(interpreter, 0, overflow, 2, &interpreted), GLWASM_ERR_GUEST);
+  EXPECT_EQ(step::invoke(interpreter, 0, overflow, 2, &interpreted), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(interpreter), GLWASM_TRAP_INTEGER_OVERFLOW);
   /* First observe traps below the retirement threshold, then continue past
    * the full 64-entry window with only ordinary Wasm traps. They must remain
    * a distinct reconstruction exit, never a named unsupported deopt. */
   for (unsigned i = 0; i < 4; ++i) {
     const uint64_t *trap_args = (i & 1u) ? zero : overflow;
-    EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, trap_args, 2, &result),
+    EXPECT_EQ(step::invoke(runtime, 0, trap_args, 2, &result),
         GLWASM_ERR_GUEST);
   }
   GLWASM_JitCacheStats stats{};
@@ -971,7 +972,7 @@ TEST(JitCache, RequiredTierCompilesGuardedDivisionAndResumesExactTraps) {
   EXPECT_EQ(stats.interpreter_only, 0u);
   for (unsigned i = 0; i < 57; ++i) {
     const uint64_t *trap_args = (i & 1u) ? zero : overflow;
-    EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, trap_args, 2, &result),
+    EXPECT_EQ(step::invoke(runtime, 0, trap_args, 2, &result),
         GLWASM_ERR_GUEST);
     EXPECT_EQ(glwasm_runtime_last_trap(runtime), (i & 1u)
         ? GLWASM_TRAP_DIVIDE_BY_ZERO : GLWASM_TRAP_INTEGER_OVERFLOW);
@@ -1008,12 +1009,12 @@ TEST(JitCache, RequiredTierCompilesFloatArithmeticAndUnorderedComparison) {
       GLWASM_TEST_JIT_INTERPRETER), GLWASM_OK);
   uint64_t result = 0;
   uint64_t interpreted = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 0, nullptr, 0, &interpreted), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(interpreter, 0, nullptr, 0, &interpreted), GLWASM_OK);
   EXPECT_EQ(result, interpreted);
   EXPECT_EQ(result, 1u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &result), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 1, nullptr, 0, &interpreted), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(interpreter, 1, nullptr, 0, &interpreted), GLWASM_OK);
   EXPECT_EQ(result, interpreted);
   EXPECT_EQ(result, 1u);
   GLWASM_JitCacheStats arithmetic{}, unordered{};
@@ -1051,16 +1052,16 @@ TEST(JitCache, RequiredTierCompilesTotalFloatConversionsAndSaturatingTruncation)
       GLWASM_TEST_JIT_INTERPRETER), GLWASM_OK);
   uint64_t result = 0;
   uint64_t interpreted = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 0, nullptr, 0, &interpreted), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(interpreter, 0, nullptr, 0, &interpreted), GLWASM_OK);
   EXPECT_EQ(result, interpreted);
   EXPECT_EQ(result, UINT32_C(0xc0e00000));
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &result), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 1, nullptr, 0, &interpreted), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(interpreter, 1, nullptr, 0, &interpreted), GLWASM_OK);
   EXPECT_EQ(result, interpreted);
   EXPECT_EQ(result, 0u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 2, nullptr, 0, &result), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 2, nullptr, 0, &interpreted), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 2, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(interpreter, 2, nullptr, 0, &interpreted), GLWASM_OK);
   EXPECT_EQ(result, interpreted);
   EXPECT_EQ(result, UINT64_C(0x3ff8000000000000));
   for (uint32_t i = 0; i < 3; ++i) {
@@ -1086,7 +1087,7 @@ TEST(JitCache, RequiredTierReturnsEveryMultiValueResult) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t results[2] = {};
   uint32_t result_count = 2;
-  ASSERT_EQ(glwasm_runtime_invoke_results(runtime, 0, nullptr, 0, results,
+  ASSERT_EQ(step::invoke_results(runtime, 0, nullptr, 0, results,
       &result_count), GLWASM_OK);
   ASSERT_EQ(result_count, 2u);
   EXPECT_EQ(results[0], 7u);
@@ -1119,7 +1120,7 @@ TEST(JitCache, RequiredTierPropagatesMultiValueDirectAndIndirectCalls) {
   uint64_t results[2] = {};
   for (const char *name : {"direct", "indirect"}) {
     uint32_t count = 2;
-    ASSERT_EQ(glwasm_runtime_invoke_export_results(runtime, name, nullptr, 0,
+    ASSERT_EQ(step::invoke_export_results(runtime, name, nullptr, 0,
         results, &count), GLWASM_OK) << name;
     ASSERT_EQ(count, 2u);
     EXPECT_EQ(results[0], 17u);
@@ -1166,7 +1167,7 @@ TEST(JitCache, RequiredTierCatchesCompiledThrowAcrossCallsByClausePriority) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
   for (const char *name : {"direct", "indirect"}) {
-    EXPECT_EQ(glwasm_runtime_invoke_export(runtime, name, nullptr, 0,
+    EXPECT_EQ(step::invoke_export(runtime, name, nullptr, 0,
         &result), GLWASM_OK) << name;
     EXPECT_EQ(result, 7u) << name;
   }
@@ -1199,7 +1200,7 @@ TEST(JitCache, RequiredTierPropagatesUnmatchedExceptionThroughCompiledFrames) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "run", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "run", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 37u);
   for (uint32_t index = 0; index < 3; ++index) {
@@ -1245,13 +1246,13 @@ TEST(JitCache, RequiredTierTransfersTypedExceptionPayloadAndReference) {
   ASSERT_EQ(glwasm_runtime_set_test_limits(runtime, UINT64_MAX, 64, 1),
       GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "payload", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "payload", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 7u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "wide", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "wide", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 9u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "reference", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "reference", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 31u);
   for (uint32_t index = 0; index < 3; ++index) {
@@ -1278,10 +1279,10 @@ TEST(JitCache, RequiredTierKeepsUncaughtAndNullThrowRefDistinct) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "uncaught", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "uncaught", nullptr, 0,
       &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_NONE);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "null_ref", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "null_ref", nullptr, 0,
       &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime),
       GLWASM_TRAP_INVALID_REFERENCE);
@@ -1313,7 +1314,7 @@ TEST(JitCache, RequiredTierLimitUnwindBypassesCatchAll) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_set_test_limits(runtime, 64, 64, 0), GLWASM_OK);
   uint64_t result = 0;
-  const GLWASM_Result limit_result = glwasm_runtime_invoke_export(runtime,
+  const GLWASM_Result limit_result = step::invoke_export(runtime,
       "run", nullptr, 0, &result);
   EXPECT_EQ(limit_result, GLWASM_ERR_LIMIT);
   GLWASM_JitCacheStats stats{};
@@ -1350,11 +1351,11 @@ TEST(JitCache, RequiredTierPauseAcrossTryTableResumesWithoutCatch) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "run", nullptr, 0,
-      &result), GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke_export(runtime, "run", nullptr, 0,
+      &result), step::kPaused);
   EXPECT_EQ(state.initial, 1u);
   int paused = 0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime, &result, &paused), GLWASM_OK);
+  EXPECT_EQ(step::resume(runtime, &result, &paused), GLWASM_OK);
   EXPECT_EQ(paused, 0);
   EXPECT_EQ(result, 42u);
   EXPECT_EQ(state.initial, 1u);
@@ -1383,8 +1384,8 @@ TEST(JitCache, RequiredTierMemoryCopyFillAndLoadStayCompiled) {
       GLWASM_TEST_JIT_INTERPRETER), GLWASM_OK);
   uint64_t result = 0;
   uint64_t interpreted = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke(interpreter, 0, nullptr, 0, &interpreted),
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  EXPECT_EQ(step::invoke(interpreter, 0, nullptr, 0, &interpreted),
       GLWASM_OK);
   EXPECT_EQ(result, interpreted);
   EXPECT_EQ(result, UINT32_C(0x2b2b2b55));
@@ -1417,7 +1418,7 @@ TEST(JitCache, RequiredTierNarrowI64StoresStayCompiled) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, UINT64_C(0x00778888));
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -1447,7 +1448,7 @@ TEST(JitCache, RequiredTierMemoryBulkBoundsExitBeforeMutation) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result),
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &result),
       GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime),
       GLWASM_TRAP_MEMORY_OUT_OF_BOUNDS);
@@ -1478,10 +1479,10 @@ TEST(JitCache, RequiredTierLongMemoryFillPollsAndResumesWithoutReplay) {
       GLWASM_TEST_JIT_INTERPRETER), GLWASM_OK);
   uint64_t result = 0;
   uint64_t expected = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 0, nullptr, 0, &expected),
+  ASSERT_EQ(step::invoke(interpreter, 0, nullptr, 0, &expected),
       GLWASM_OK);
   EXPECT_EQ(expected, 42u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, expected);
   EXPECT_EQ(glwasm_runtime_test_fuel_used(runtime),
       glwasm_runtime_test_fuel_used(interpreter));
@@ -1491,10 +1492,10 @@ TEST(JitCache, RequiredTierLongMemoryFillPollsAndResumesWithoutReplay) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_test_pause_after_bulk_chunks(paused, 1),
       GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke(paused, 0, nullptr, 0, &result),
-      GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke(paused, 0, nullptr, 0, &result),
+      step::kPaused);
   int still_paused = 1;
-  ASSERT_EQ(glwasm_runtime_resume(paused, &result, &still_paused),
+  ASSERT_EQ(step::resume(paused, &result, &still_paused),
       GLWASM_OK);
   EXPECT_EQ(still_paused, 0);
   EXPECT_EQ(result, expected);
@@ -1530,10 +1531,10 @@ TEST(JitCache, RequiredTierLongOverlappingMemoryCopyMatchesInterpreter) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t expected = 0, actual = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 0, nullptr, 0, &expected),
+  ASSERT_EQ(step::invoke(interpreter, 0, nullptr, 0, &expected),
       GLWASM_OK);
   EXPECT_EQ(expected, 85u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &actual),
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &actual),
       GLWASM_OK);
   EXPECT_EQ(actual, expected);
   EXPECT_EQ(glwasm_runtime_test_fuel_used(runtime),
@@ -1552,10 +1553,10 @@ TEST(JitCache, RequiredTierLongOverlappingMemoryCopyMatchesInterpreter) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_test_pause_after_bulk_chunks(paused, 2),
       GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke(paused, 0, nullptr, 0, &actual),
-      GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke(paused, 0, nullptr, 0, &actual),
+      step::kPaused);
   int still_paused = 1;
-  ASSERT_EQ(glwasm_runtime_resume(paused, &actual, &still_paused),
+  ASSERT_EQ(step::resume(paused, &actual, &still_paused),
       GLWASM_OK);
   EXPECT_EQ(still_paused, 0);
   EXPECT_EQ(actual, expected);
@@ -1586,10 +1587,10 @@ TEST(JitCache, Wasm32BulkOperandsIgnoreOldUpperSpillBits) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t expected = 0, actual = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 0, nullptr, 0, &expected),
+  ASSERT_EQ(step::invoke(interpreter, 0, nullptr, 0, &expected),
       GLWASM_OK);
   EXPECT_EQ(expected, 7u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &actual), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &actual), GLWASM_OK);
   EXPECT_EQ(actual, expected);
   EXPECT_EQ(glwasm_runtime_test_fuel_used(runtime),
       glwasm_runtime_test_fuel_used(interpreter));
@@ -1616,7 +1617,7 @@ TEST(JitCache, ObservedGuestFunctionsIncludeCompiledInternalCallees) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_test_reset_observed_functions(runtime), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   uint32_t required = 0;
   uint8_t too_small[1] = {0xa5};
@@ -1659,11 +1660,11 @@ TEST(JitCache, RequiredTierDirectAndTailCallsReturnThroughCompiledCallee) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t argument[] = {41};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 83u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 2, argument, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 2, argument, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 3, argument, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 3, argument, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   GLWASM_JitCacheStats direct{}, tail{}, callee{}, nested{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 1, &direct), GLWASM_OK);
@@ -1701,7 +1702,7 @@ TEST(JitCache, RequiredTierIndirectTailCallReturnsThroughCompiledCallee) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t argument[] = {41};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "tail", argument, 1,
+  ASSERT_EQ(step::invoke_export(runtime, "tail", argument, 1,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   GLWASM_JitCacheStats stats{};
@@ -1730,7 +1731,7 @@ TEST(JitCache, WideCallUsesNamedPreEffectExitAboveBackendValueLimit) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_AUTO), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "caller", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "caller", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 7u);
   EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0x10), 1u);
@@ -1763,7 +1764,7 @@ TEST(JitCache, WideNestedSignatureHasCountedRefusalBeyondInlineArguments) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_AUTO), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "caller", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "caller", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 99u);
   GLWASM_JitCacheStats caller{}, callee{};
@@ -1794,7 +1795,7 @@ TEST(JitCache, WideResultSignatureUsesInterpreterAfterCountedRefusal) {
       GLWASM_TEST_JIT_AUTO), GLWASM_OK);
   uint64_t results[17] = {};
   uint32_t result_count = 17;
-  ASSERT_EQ(glwasm_runtime_invoke_export_results(runtime, "wide", nullptr, 0,
+  ASSERT_EQ(step::invoke_export_results(runtime, "wide", nullptr, 0,
       results, &result_count), GLWASM_OK);
   ASSERT_EQ(result_count, 17u);
   for (uint32_t i = 0; i < result_count; ++i) EXPECT_EQ(results[i], i);
@@ -1825,7 +1826,7 @@ ExternrefRun run_externref_export(GLWASM_Runtime *runtime, const char *name,
     const uint64_t *arguments, uint32_t argument_count) {
   ExternrefRun run;
   run.count = 2;
-  run.status = glwasm_runtime_invoke_export_results(runtime, name, arguments,
+  run.status = step::invoke_export_results(runtime, name, arguments,
       argument_count, run.results, &run.count);
   return run;
 }
@@ -1941,7 +1942,7 @@ TEST(JitCache, ExternrefValuesCompileAsOpaqueTokens) {
 
   const uint64_t null_reference[] = {0};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(compiled, "exception_ref",
+  ASSERT_EQ(step::invoke_export(compiled, "exception_ref",
       null_reference, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 32u);
   GLWASM_JitCacheStats exception{};
@@ -1973,21 +1974,21 @@ TEST(JitCache, RequiredTierCompilesGlobalTableGetMemorySizeAndUnreachable) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "dead", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "dead", nullptr, 0,
       &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_UNREACHABLE);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "get_global", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "get_global", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 9u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "set_global", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "set_global", nullptr, 0,
       &result), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "get_global", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "get_global", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 11u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "memory_size", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "memory_size", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 1u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "table_get", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "table_get", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 1u);
   /* None leaves compiled code but `unreachable`, whose trap the
@@ -2041,7 +2042,7 @@ TEST(JitCache, RequiredTierSupportsAllNumericGlobalTypes) {
   };
   for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
     uint64_t result = 0;
-    ASSERT_EQ(glwasm_runtime_invoke_export(runtime, cases[i].name,
+    ASSERT_EQ(step::invoke_export(runtime, cases[i].name,
         &cases[i].value, 1, &result), GLWASM_OK) << cases[i].name;
     EXPECT_EQ(result, cases[i].value) << cases[i].name;
     GLWASM_JitCacheStats stats{};
@@ -2074,9 +2075,9 @@ TEST(JitCache, RequiredTierTableSetStoresCompiled) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "set", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "set", nullptr, 0,
       &result), GLWASM_OK);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "read", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "read", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 37u);
   EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0x26), 0u);
@@ -2115,34 +2116,34 @@ TEST(JitCache, RequiredTierCompilesMemoryAndTableSegmentOperations) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "call", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "call", nullptr, 0,
       &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_UNINITIALIZED_ELEMENT);
   for (const char *name : {"memory_init", "table_init"})
-    ASSERT_EQ(glwasm_runtime_invoke_export(runtime, name, nullptr, 0,
+    ASSERT_EQ(step::invoke_export(runtime, name, nullptr, 0,
         &result), GLWASM_OK) << name;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "byte", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "byte", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, static_cast<uint64_t>('x'));
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "call", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "call", nullptr, 0,
       &result), GLWASM_OK);
   for (const char *name : {"data_drop", "elem_drop"})
-    ASSERT_EQ(glwasm_runtime_invoke_export(runtime, name, nullptr, 0,
+    ASSERT_EQ(step::invoke_export(runtime, name, nullptr, 0,
         &result), GLWASM_OK) << name;
   /* A dropped segment has length zero, so a one-element init traps. */
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "memory_init", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "memory_init", nullptr, 0,
       &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_MEMORY_OUT_OF_BOUNDS);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "table_init", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "table_init", nullptr, 0,
       &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_TABLE_OUT_OF_BOUNDS);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "table_size", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "table_size", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 2u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "table_grow", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "table_grow", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 2u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "table_size", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "table_size", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 3u);
   for (uint16_t opcode : {0xfc08, 0xfc09, 0xfc0c, 0xfc0d, 0xfc0f, 0xfc10})
@@ -2171,7 +2172,7 @@ TEST(JitCache, RequiredTierNestedCalleeDeoptResumesBeforeUnsupportedEffect) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t argument[] = {42};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 21u);
   /* An externref table's table.get always exits, before its effect. */
   EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0x25), 1u);
@@ -2208,7 +2209,7 @@ TEST(JitCache, ArtifactCountsItsDeoptCellsOnce) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t argument[] = {42};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, argument, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, argument, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 21u);
   GRCORE_Code *handle = GHOTIIO_LANG_WASM(glwasm_jit_cache_retain_code)(
       module->jit_cache, 0);
@@ -2246,7 +2247,7 @@ TEST(JitCache, RecursiveNamedExitIsAttributedOnlyToExecutingFrame) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t argument[] = {3};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, argument, 1, &result),
+  ASSERT_EQ(step::invoke(runtime, 0, argument, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, 7u);
   GLWASM_JitCacheStats stats{};
@@ -2277,7 +2278,7 @@ TEST(JitCache, RequiredTierCompiledCalleeExceptionReachesCompiledHandler) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t argument[] = {42};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   /* The callee raises a Wasm exception and the compiled caller selects the
    * first matching handler and moves its payload into the target label. */
@@ -2306,7 +2307,7 @@ TEST(JitCache, ExnrefSignatureUsesStableCompiledReferenceToken) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
   const uint64_t null_reference[] = {0};
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "null_ref", null_reference, 1,
+  EXPECT_EQ(step::invoke_export(runtime, "null_ref", null_reference, 1,
       &result), GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_INVALID_REFERENCE);
   GLWASM_JitCacheStats stats{};
@@ -2338,7 +2339,7 @@ TEST(JitCache, RequiredTierCompiledImportedBoundaryInvokesHostOnce) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   EXPECT_EQ(calls, 1u);
   EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0x10), 0u);
@@ -2376,10 +2377,10 @@ TEST(JitCache, HostI32AndF32ArgumentsIgnoreOldUpperSpillBits) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t expected = 0, actual = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 1, nullptr, 0, &expected),
+  ASSERT_EQ(step::invoke(interpreter, 1, nullptr, 0, &expected),
       GLWASM_OK);
   EXPECT_EQ(expected, 42u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &actual),
+  ASSERT_EQ(step::invoke(runtime, 1, nullptr, 0, &actual),
       GLWASM_OK);
   EXPECT_EQ(actual, expected);
   GLWASM_JitCacheStats stats{};
@@ -2412,11 +2413,11 @@ TEST(JitCache, RequiredTierHostPauseReconstructsCallAndUsesContinuation) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &result),
-      GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke(runtime, 1, nullptr, 0, &result),
+      step::kPaused);
   EXPECT_EQ(state.initial, 1u);
   int paused = 0;
-  EXPECT_EQ(glwasm_runtime_resume(runtime, &result, &paused), GLWASM_OK);
+  EXPECT_EQ(step::resume(runtime, &result, &paused), GLWASM_OK);
   EXPECT_EQ(paused, 0);
   EXPECT_EQ(result, 42u);
   EXPECT_EQ(state.initial, 1u);
@@ -2446,7 +2447,7 @@ TEST(JitCache, RequiredTierHostErrorDoesNotReplayCompletedCallback) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &result),
+  EXPECT_EQ(step::invoke(runtime, 1, nullptr, 0, &result),
       GLWASM_ERR_LINK);
   EXPECT_EQ(calls, 1u);
   glwasm_runtime_destroy(runtime);
@@ -2471,7 +2472,7 @@ TEST(JitCache, RequiredTierIndirectCallCompilesAndDispatchesTableTarget) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t argument[] = {40};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   GLWASM_JitCacheStats caller{}, callee{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 1, &caller), GLWASM_OK);
@@ -2512,16 +2513,16 @@ TEST(JitCache, DynamicIndirectDispatchIsBoundedAndInstanceLocal) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t zero[] = {0}, one[] = {1};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(first, "run", zero, 1, &result),
+  ASSERT_EQ(step::invoke_export(first, "run", zero, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, 56u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(second, "run", one, 1, &result),
+  ASSERT_EQ(step::invoke_export(second, "run", one, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, 72u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(first, "tail", one, 1, &result),
+  ASSERT_EQ(step::invoke_export(first, "tail", one, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, 9u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(second, "tail", zero, 1, &result),
+  ASSERT_EQ(step::invoke_export(second, "tail", zero, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, 7u);
   GLWASM_JitCacheStats run{}, tail{};
@@ -2561,7 +2562,7 @@ TEST(JitCache, RequiredTierTableCopyFillAndNullFunctionReferenceStayCompiled) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t argument[] = {4};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, argument, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 168u);
   GLWASM_JitCacheStats run{}, callee{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 1, &run), GLWASM_OK);
@@ -2604,10 +2605,10 @@ TEST(JitCache, Table32BulkOperandsIgnoreOldUpperSpillBits) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t expected = 0, actual = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 1, nullptr, 0, &expected),
+  ASSERT_EQ(step::invoke(interpreter, 1, nullptr, 0, &expected),
       GLWASM_OK);
   EXPECT_EQ(expected, 42u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &actual),
+  ASSERT_EQ(step::invoke(runtime, 1, nullptr, 0, &actual),
       GLWASM_OK);
   EXPECT_EQ(actual, expected);
   GLWASM_JitCacheStats stats{};
@@ -2633,7 +2634,7 @@ TEST(JitCache, RequiredTierTableBulkBoundsExitBeforeMutation) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result),
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &result),
       GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_TABLE_OUT_OF_BOUNDS);
   GLWASM_JitCacheStats stats{};
@@ -2663,7 +2664,7 @@ TEST(JitCache, RequiredTierLongTableFillExitsBeforeInterpreterContinuation) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &result),
+  EXPECT_EQ(step::invoke(runtime, 1, nullptr, 0, &result),
       GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime),
       GLWASM_TRAP_UNINITIALIZED_ELEMENT);
@@ -2695,10 +2696,10 @@ TEST(JitCache, RequiredTierStructuredControlCompilesResultJoins) {
       GLWASM_TEST_JIT_INTERPRETER), GLWASM_OK);
   const uint64_t interpreter_true[] = {7}, interpreter_false[] = {0};
   uint64_t interpreter_result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 4, interpreter_true, 1,
+  ASSERT_EQ(step::invoke(interpreter, 4, interpreter_true, 1,
       &interpreter_result), GLWASM_OK);
   EXPECT_EQ(interpreter_result, 1u);
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 4, interpreter_false, 1,
+  ASSERT_EQ(step::invoke(interpreter, 4, interpreter_false, 1,
       &interpreter_result), GLWASM_OK);
   EXPECT_EQ(interpreter_result, 2u);
   glwasm_runtime_destroy(interpreter);
@@ -2707,25 +2708,25 @@ TEST(JitCache, RequiredTierStructuredControlCompilesResultJoins) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 7u);
   const uint64_t seven[] = {7};
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, seven, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, seven, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 7u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 2, seven, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 2, seven, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 7u);
   const uint64_t zero[] = {0};
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 2, zero, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 2, zero, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 0u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 3, zero, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 3, zero, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 33u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 3, seven, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 3, seven, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 33u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 4, seven, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 4, seven, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 1u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 4, zero, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 4, zero, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 2u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 5, seven, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 5, seven, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 7u);
   /* Result-bearing controls and their branch joins remain compiled. */
   EXPECT_EQ(glwasm_runtime_test_jit_opcode_exit_count(runtime, 0x02), 0u);
@@ -2775,21 +2776,21 @@ TEST(JitCache, RequiredTierPreservesTypedControlParametersAndBranchPayloads) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
   const uint64_t zero[] = {0}, one[] = {1}, four[] = {4};
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, zero, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, zero, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 44u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, one, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, one, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 48u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, zero, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, zero, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 1u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, four, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, four, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 4u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 2, zero, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 2, zero, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 19u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 2, one, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 2, one, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 18u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 3, zero, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 3, zero, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 48u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 3, one, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 3, one, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 7u);
   for (uint32_t i = 0; i < 4; ++i) {
     GLWASM_JitCacheStats stats{};
@@ -2823,7 +2824,7 @@ TEST(JitCache, RequiredTierRunsLoopBackedgesWithExactFrameControlState) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t argument[] = {10};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, argument, 1, &result),
+  ASSERT_EQ(step::invoke(runtime, 0, argument, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, 45u);
   GLWASM_JitCacheStats stats{};
@@ -2861,10 +2862,10 @@ TEST(JitCache, MutableLocalKeepsEarlierStackCopyAcrossLoopAndDeopt) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t iterations[] = {4};
   uint64_t expected = 0, actual = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(interpreter, 0, iterations, 1, &expected),
+  ASSERT_EQ(step::invoke(interpreter, 0, iterations, 1, &expected),
       GLWASM_OK);
   EXPECT_EQ(expected, 14u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, iterations, 1, &actual),
+  ASSERT_EQ(step::invoke(runtime, 0, iterations, 1, &actual),
       GLWASM_OK);
   EXPECT_EQ(actual, expected);
   /* table.get exits after the local changed. Rebuilding requires both
@@ -2879,10 +2880,10 @@ TEST(JitCache, MutableLocalKeepsEarlierStackCopyAcrossLoopAndDeopt) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(paused_runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_request_test_pause(paused_runtime), GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke(paused_runtime, 0, iterations, 1, &actual),
-      GLWASM_ERR_PAUSED);
+  EXPECT_EQ(step::invoke(paused_runtime, 0, iterations, 1, &actual),
+      step::kPaused);
   int paused = 1;
-  ASSERT_EQ(glwasm_runtime_resume(paused_runtime, &actual, &paused),
+  ASSERT_EQ(step::resume(paused_runtime, &actual, &paused),
       GLWASM_OK);
   EXPECT_EQ(paused, 0);
   EXPECT_EQ(actual, expected);
@@ -2912,9 +2913,9 @@ TEST(JitCache, ConditionalBranchDiscardsOnlyTakenPathOperands) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
   const uint64_t taken[] = {1}, fallthrough[] = {0};
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, taken, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, taken, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 0u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, fallthrough, 1, &result),
+  ASSERT_EQ(step::invoke(runtime, 0, fallthrough, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, 40u);
   GLWASM_JitCacheStats stats{};
@@ -2937,7 +2938,7 @@ TEST(JitCache, DeadFinalEndAfterEarlyReturnKeepsCompiledReturn) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 7u);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -2963,9 +2964,9 @@ TEST(JitCache, BranchJoinRestoresOperandShapeAfterOtherPathReturns) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
   const uint64_t taken[] = {1}, fallthrough[] = {0};
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, taken, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, taken, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, fallthrough, 1, &result),
+  ASSERT_EQ(step::invoke(runtime, 0, fallthrough, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, 7u);
   GLWASM_JitCacheStats stats{};
@@ -2992,7 +2993,7 @@ TEST(JitCache, LongShallowFunctionUsesVerifiedFrameDepthAndPcBlockBudget) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 9u);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -3019,7 +3020,7 @@ TEST(JitCache, VerifiedFrameAboveDefaultJitSlotBudgetCompiles) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 9u);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -3046,15 +3047,15 @@ TEST(JitCache, RequiredTierSelectMergesCompiledValuesForBothConditions) {
   uint64_t yes[] = {7, 9, 1};
   uint64_t no[] = {7, 9, 0};
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, yes, 3, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, yes, 3, &result), GLWASM_OK);
   EXPECT_EQ(result, 7u);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, no, 3, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, no, 3, &result), GLWASM_OK);
   EXPECT_EQ(result, 9u);
   uint64_t wide_yes[] = {UINT64_C(0x100000001), UINT64_C(0x200000002), 1};
   uint64_t wide_no[] = {UINT64_C(0x100000001), UINT64_C(0x200000002), 0};
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, wide_yes, 3, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, wide_yes, 3, &result), GLWASM_OK);
   EXPECT_EQ(result, wide_yes[0]);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, wide_no, 3, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, wide_no, 3, &result), GLWASM_OK);
   EXPECT_EQ(result, wide_no[1]);
   GLWASM_JitCacheStats untyped{}, typed{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &untyped), GLWASM_OK);
@@ -3088,18 +3089,18 @@ TEST(JitCache, RequiredTierMemoryGrowthAndTableGetMatchInterpreterEffects) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 1, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 1, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 1u);
   const uint64_t index[] = {0};
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 2, index, 1, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 2, index, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 0u);
   const uint64_t out_of_bounds[] = {1};
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 2, out_of_bounds, 1, &result),
+  EXPECT_EQ(step::invoke(runtime, 2, out_of_bounds, 1, &result),
       GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime), GLWASM_TRAP_TABLE_OUT_OF_BOUNDS);
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 3, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 3, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 4, nullptr, 0, &result),
+  EXPECT_EQ(step::invoke(runtime, 4, nullptr, 0, &result),
       GLWASM_ERR_GUEST);
   EXPECT_EQ(glwasm_runtime_last_trap(runtime),
       GLWASM_TRAP_MEMORY_OUT_OF_BOUNDS);
@@ -3144,7 +3145,7 @@ TEST(JitCache, NoMaximumMemoryDeclarationHonorsRuntimeResourceCap) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
+  ASSERT_EQ(step::invoke(runtime, 0, nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, UINT32_MAX);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -3187,10 +3188,10 @@ TEST(JitCache, DeoptPreservesExactFloatingPointPayloadBits) {
   uint64_t result = 0;
   // First execute through the interpreter so the binary fixture's semantics
   // are checked independently of JIT reconstruction.
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, f32_payload, 1, &result),
+  EXPECT_EQ(step::invoke(runtime, 0, f32_payload, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, f32_payload[0]);
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 1, f64_payload, 1, &result),
+  EXPECT_EQ(step::invoke(runtime, 1, f64_payload, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, f64_payload[0]);
   glwasm_runtime_destroy(runtime);
@@ -3198,10 +3199,10 @@ TEST(JitCache, DeoptPreservesExactFloatingPointPayloadBits) {
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, f32_payload, 1, &result),
+  EXPECT_EQ(step::invoke(runtime, 0, f32_payload, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, f32_payload[0]);
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 1, f64_payload, 1, &result),
+  EXPECT_EQ(step::invoke(runtime, 1, f64_payload, 1, &result),
       GLWASM_OK);
   EXPECT_EQ(result, f64_payload[0]);
   for (uint32_t function = 0; function <= 1; ++function) {
@@ -3230,7 +3231,7 @@ TEST(JitCache, RequiredTierFloatSignatureExecutesCompiledArithmetic) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t arguments[] = {UINT32_C(0x3fc00000), UINT32_C(0x40100000)};
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, arguments, 2, &result),
+  EXPECT_EQ(step::invoke(runtime, 0, arguments, 2, &result),
       GLWASM_OK);
   EXPECT_EQ(result, UINT32_C(0x40700000));
   GLWASM_JitCacheStats stats{};
@@ -3315,7 +3316,7 @@ TEST(JitCache, RequiredTierTrappingFloatConversionsMatchAtEveryBound) {
         : std::string(cases[i].op) + " " + cases[i].input);
     uint64_t result = 0;
     const bool traps = is_nan || cases[i].expected == kTrap;
-    const GLWASM_Result invoked = glwasm_runtime_invoke(runtime,
+    const GLWASM_Result invoked = step::invoke(runtime,
         static_cast<uint32_t>(i), nullptr, 0, &result);
     if (traps) {
       EXPECT_EQ(invoked, GLWASM_ERR_GUEST);
@@ -3359,7 +3360,7 @@ TEST(JitCache, RequiredTierMemoryGrowReturnsOldPagesWithoutReplay) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
   const uint64_t args[] = {1};
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, args, 1, &result), GLWASM_OK);
+  EXPECT_EQ(step::invoke(runtime, 0, args, 1, &result), GLWASM_OK);
   EXPECT_EQ(result, 1u) << "memory.grow returns the old page count";
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -3387,7 +3388,7 @@ TEST(JitCache, RequiredTierReportsUnsupportedValueSignature) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
   const uint64_t argument[17] = {};
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, argument, 17, &result),
+  EXPECT_EQ(step::invoke(runtime, 0, argument, 17, &result),
       GLWASM_ERR_UNSUPPORTED);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -3415,7 +3416,7 @@ TEST(JitCache, RequiredTierReportsActivationLimitInsteadOfInterpreting) {
   ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke(runtime, 0, nullptr, 0, &result),
+  EXPECT_EQ(step::invoke(runtime, 0, nullptr, 0, &result),
       GLWASM_ERR_LIMIT);
   GLWASM_JitCacheStats stats{};
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 0, &stats), GLWASM_OK);
@@ -3451,7 +3452,7 @@ TEST(JitCache, RequiredTierRunsInAnExternalNestedContext) {
   ASSERT_EQ(grcore_engine_register(context, &external_caller, &caller),
       GRCORE_OK);
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_nested(runtime, context, caller, 0x9911,
+  EXPECT_EQ(step::invoke_nested(runtime, context, caller, 0x9911,
       "run", nullptr, 0, &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   GLWASM_JitCacheStats stats{};
@@ -3477,7 +3478,7 @@ TEST(JitCache, RequiredTierCompilesI32BitwiseOperations) {
       GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
   const uint64_t arguments[] = {UINT64_C(0x55aa), UINT64_C(0x0ff0)};
   uint64_t result = 0;
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "run", arguments, 2,
+  EXPECT_EQ(step::invoke_export(runtime, "run", arguments, 2,
       &result), GLWASM_OK);
   EXPECT_EQ(result, UINT64_C(0x05a0));
   GLWASM_JitCacheStats stats{};
@@ -3540,7 +3541,7 @@ TEST(JitCache, RequiredTierCompilesEveryIntegerBitwiseOperatorAtItsWidth) {
         GLWASM_TEST_JIT_REQUIRE), GLWASM_OK);
     const uint64_t arguments[] = {test.left, test.right};
     uint64_t result = 0;
-    EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "run", arguments, 2,
+    EXPECT_EQ(step::invoke_export(runtime, "run", arguments, 2,
         &result), GLWASM_OK);
     EXPECT_EQ(result, test.expected);
     GLWASM_JitCacheStats stats{};
@@ -3573,16 +3574,16 @@ TEST(JitCache, RetiredNestedTargetsDeoptDirectAndIndirectCallersSafely) {
   GLWASM_Runtime *runtime = nullptr;
   ASSERT_EQ(glwasm_runtime_create(module, &runtime), GLWASM_OK);
   uint64_t result = 0;
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "run", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "run", nullptr, 0,
       &result), GLWASM_OK);
   ASSERT_EQ(result, 42u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "tail", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "tail", nullptr, 0,
       &result), GLWASM_OK);
   ASSERT_EQ(result, 42u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "indirect", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "indirect", nullptr, 0,
       &result), GLWASM_OK);
   ASSERT_EQ(result, 42u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime, "tail_indirect", nullptr, 0,
+  ASSERT_EQ(step::invoke_export(runtime, "tail_indirect", nullptr, 0,
       &result), GLWASM_OK);
   ASSERT_EQ(result, 42u);
   GLWASM_JitCacheStats direct_stats{}, tail_stats{}, indirect_stats{},
@@ -3609,16 +3610,16 @@ TEST(JitCache, RetiredNestedTargetsDeoptDirectAndIndirectCallersSafely) {
   /* All caller artifacts remain installed. Their direct/indirect call hooks
    * and tail-call slot helpers must deopt to the interpreter instead of
    * invoking a cleared entry pointer. */
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "run", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "run", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "tail", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "tail", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "indirect", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "indirect", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
-  EXPECT_EQ(glwasm_runtime_invoke_export(runtime, "tail_indirect", nullptr, 0,
+  EXPECT_EQ(step::invoke_export(runtime, "tail_indirect", nullptr, 0,
       &result), GLWASM_OK);
   EXPECT_EQ(result, 42u);
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime, 1, &direct_stats),
@@ -3662,7 +3663,7 @@ TEST(JitCache, NestedAndTailCallsDriveTheGuestVisibleRetirementWindow) {
   /* Fill 56 slots with ordinary nested returns. The callee must remain
    * compiled while the 64-entry observation window is not yet full. */
   for(size_t call=0;call<56;call++) {
-    ASSERT_EQ(glwasm_runtime_invoke_export(runtime,"run",no_exit,1,&result),
+    ASSERT_EQ(step::invoke_export(runtime,"run",no_exit,1,&result),
         GLWASM_OK)<<"normal nested return "<<call;
     ASSERT_EQ(result,42u);
   }
@@ -3676,12 +3677,12 @@ TEST(JitCache, NestedAndTailCallsDriveTheGuestVisibleRetirementWindow) {
    * The interpreter resumes and completes; both paths attribute the deopt to
    * the callee. */
   for(size_t call=0;call<4;call++) {
-    ASSERT_EQ(glwasm_runtime_invoke_export(runtime,"run",deopt,1,&result),
+    ASSERT_EQ(step::invoke_export(runtime,"run",deopt,1,&result),
         GLWASM_OK)<<"deopting nested call "<<call;
     ASSERT_EQ(result,42u);
   }
   for(size_t call=0;call<3;call++) {
-    ASSERT_EQ(glwasm_runtime_invoke_export(runtime,"tail",deopt,1,&result),
+    ASSERT_EQ(step::invoke_export(runtime,"tail",deopt,1,&result),
         GLWASM_OK)<<"deopting tail handoff "<<call;
     ASSERT_EQ(result,42u);
   }
@@ -3694,7 +3695,7 @@ TEST(JitCache, NestedAndTailCallsDriveTheGuestVisibleRetirementWindow) {
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime,2,&tail),GLWASM_OK);
   EXPECT_EQ(tail.completed_without_deopt,3u);
 
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime,"tail",deopt,1,&result),
+  ASSERT_EQ(step::invoke_export(runtime,"tail",deopt,1,&result),
       GLWASM_OK);
   ASSERT_EQ(result,42u);
   ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime,0,&callee),GLWASM_OK);
@@ -3706,10 +3707,10 @@ TEST(JitCache, NestedAndTailCallsDriveTheGuestVisibleRetirementWindow) {
 
   /* Retirement removes only the native entry. The same nested guest code
    * remains callable through the interpreter on every caller path. */
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime,"run",deopt,1,&result),
+  ASSERT_EQ(step::invoke_export(runtime,"run",deopt,1,&result),
       GLWASM_OK);
   EXPECT_EQ(result,42u);
-  ASSERT_EQ(glwasm_runtime_invoke_export(runtime,"tail",deopt,1,&result),
+  ASSERT_EQ(step::invoke_export(runtime,"tail",deopt,1,&result),
       GLWASM_OK);
   EXPECT_EQ(result,42u);
   glwasm_runtime_destroy(runtime);

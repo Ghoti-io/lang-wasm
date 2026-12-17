@@ -154,8 +154,13 @@ GLWASM_Result boundary_call(const GLWASM_HostCall *call, uint64_t *out) {
   if (!state || !state->nested || call->argument_count != 1)
     return GLWASM_ERR_INTERNAL;
   ++state->calls;
-  return glwasm_runtime_invoke_nested(state->nested, call->context,
-      state->engine, call->instance_token, "nested", call->arguments, 1, out);
+  GRCORE_Outcome outcome = GRCORE_OUTCOME_FINISHED;
+  const GLWASM_Result result = glwasm_runtime_invoke_nested(state->nested,
+      call->context, state->engine, call->instance_token, "nested",
+      call->arguments, 1, out, &outcome);
+  if (result == GLWASM_OK && outcome != GRCORE_OUTCOME_FINISHED)
+    return GLWASM_ERR_INTERNAL;
+  return result;
 }
 struct Instance {
   GLWASM_Module *module = nullptr;
@@ -227,8 +232,11 @@ void make_instance(Instance &i, const std::vector<uint8_t> &binary,
 }
 uint64_t invoke(Instance &i, uint64_t n) {
   uint64_t arg = n, result = 0;
-  require(glwasm_runtime_invoke(i.runtime, i.function, &arg, 1, &result),
-      "invoke workload");
+  GRCORE_Outcome outcome = GRCORE_OUTCOME_FINISHED;
+  require(glwasm_runtime_invoke(i.runtime, i.function, &arg, 1, &result,
+      &outcome), "invoke workload");
+  if (outcome != GRCORE_OUTCOME_FINISHED)
+    throw std::runtime_error("workload paused");
   return result;
 }
 uint64_t compiled_entries(Instance &i, bool jit) {
@@ -476,11 +484,14 @@ void run_step(const Meta &m, const std::vector<uint8_t> &binary,
       throw std::runtime_error("cannot set first-instruction breakpoint");
     uint64_t arg = m.iterations, result = 0;
     auto start = Clock::now();
-    GLWASM_Result r = glwasm_runtime_invoke(i.runtime, i.function, &arg, 1, &result);
+    GRCORE_Outcome outcome = GRCORE_OUTCOME_FINISHED;
+    GLWASM_Result r = glwasm_runtime_invoke(i.runtime, i.function, &arg, 1,
+        &result, &outcome);
     auto stop = Clock::now();
     const uint64_t stop_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(stop-start).count();
     record_sample_result(stop_ns, result);
-    if (r != GLWASM_ERR_PAUSED) throw std::runtime_error("breakpoint did not pause execution");
+    if (r != GLWASM_OK || outcome != GRCORE_OUTCOME_PAUSED)
+      throw std::runtime_error("breakpoint did not pause execution");
     GRCORE_PollIdentity stopped_identity{};
     if (grcore_context_poll_identity(context, &stopped_identity) != GRCORE_OK ||
         stopped_identity.function != identity_function ||
@@ -500,12 +511,11 @@ void run_step(const Meta &m, const std::vector<uint8_t> &binary,
     if (grdbg_debugger_step(i.debugger, GRDBG_STEP_INSTRUCTION) != GRDBG_OK)
       throw std::runtime_error("cannot request instruction step");
     start = Clock::now();
-    int paused = 0;
-    r = glwasm_runtime_resume(i.runtime, &result, &paused);
+    r = glwasm_runtime_resume(i.runtime, &result, &outcome);
     stop = Clock::now();
     const uint64_t resume_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(stop-start).count();
     record_sample_result(resume_ns, result);
-    if (r != GLWASM_ERR_PAUSED || !paused)
+    if (r != GLWASM_OK || outcome != GRCORE_OUTCOME_PAUSED)
       throw std::runtime_error("instruction step did not stop with correct result");
     GRCORE_PollIdentity step_identity{};
     if (grcore_context_poll_identity(context, &step_identity) != GRCORE_OK ||
@@ -518,7 +528,8 @@ void run_step(const Meta &m, const std::vector<uint8_t> &binary,
       throw std::runtime_error("resume stop was not a step");
     if (grdbg_debugger_continue(i.debugger) != GRDBG_OK)
       throw std::runtime_error("cannot clear debugger step request");
-    while (r == GLWASM_ERR_PAUSED) r = glwasm_runtime_resume(i.runtime, &result, &paused);
+    while (r == GLWASM_OK && outcome == GRCORE_OUTCOME_PAUSED)
+      r = glwasm_runtime_resume(i.runtime, &result, &outcome);
     if (r != GLWASM_OK || result != expected_result)
       throw std::runtime_error("post-diagnostic invocation failed");
     const uint64_t entries = compiled_entries(i, false);

@@ -393,6 +393,22 @@ and segment-drop state; imported resources, reference-bearing modules, and
 pending host continuations are rejected explicitly until their owners provide
 snapshot hooks.
 
+A pause is reported as runtime-core reports one: the entry returns `GLWASM_OK`
+and writes a `GRCORE_Outcome`. An error code for a pause would make every host
+tell a resumable run from a failed one by the code, where a runtime-core host
+reads the outcome. A host callback asks for a pause with
+`GLWASM_CALLBACK_PAUSE`, which no function of the library returns. A
+suspension is not a pause of the context and keeps its own result,
+`GLWASM_ERR_SUSPENDED`.
+
+A start function may pause. Instantiation has applied the segments by then, so
+the instance exists: it is returned with a paused outcome and its start
+function is resumed like any invocation.
+
+runtime-core's continuation record and call request are for a callback that
+asks for guest code to be run and is resumed with its result. No host callback
+of this library can ask for that, so neither is used.
+
 The mixed-engine boundary API stores engine identity, an opaque instance token,
 and foreign exception origin/identity in runtime-core activation state. It does
 not store or interpret heap addresses. A test-only provider fixture exercises

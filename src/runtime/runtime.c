@@ -1818,14 +1818,14 @@ static GLWASM_Result call_host(GLWASM_Runtime *caller, const StoreFunc *f,
   if(cr!=GRCORE_OK){
     return map_core_result(cr);
   }
-  /* A host callback that returns PAUSED is a resumable state-machine step.
+  /* A host callback that returns CALLBACK_PAUSE is a resumable state-machine step.
    * Its C activation is closed here; execute() restores the Wasm call operands
    * and retries this callback when the context resumes. */
-  if(result_code==GLWASM_ERR_PAUSED && !binding->resume &&
+  if(result_code==GLWASM_CALLBACK_PAUSE && !binding->resume &&
       !binding->resume_results)return GLWASM_ERR_INVALID;
   /* Nor can it pause inside a suspendable invocation, whose caller cannot
    * pause there: such a binding suspends instead. */
-  if(result_code==GLWASM_ERR_PAUSED&&store->run.suspendable)
+  if(result_code==GLWASM_CALLBACK_PAUSE&&store->run.suspendable)
     return GLWASM_ERR_INVALID;
   /* Only a suspendable invocation can be suspended, and only by a binding
    * that can be continued. */
@@ -1930,7 +1930,7 @@ static uint32_t wasm_jit_host_call(void *environment, uint64_t function,
     run->paused = 1;
     return 1u;
   }
-  if (called == GLWASM_ERR_PAUSED) {
+  if (called == GLWASM_CALLBACK_PAUSE) {
     run->pending_host = 1;
     run->pending_host_function = instruction.a;
     GRCORE_Verdict verdict = request_host_pause(runtime->store->run.ctx,
@@ -3458,7 +3458,7 @@ static GRCORE_Step execute_impl(GRCORE_Context *ctx, void *opaque) {
         r->pending_host=1;r->pending_host_function=r->entry;
         r->suspended=1;return GRCORE_STEP_PAUSED;
       }
-      if(called==GLWASM_ERR_PAUSED){
+      if(called==GLWASM_CALLBACK_PAUSE){
         r->pending_host=1;r->pending_host_function=r->entry;
         GRCORE_Verdict verdict=request_host_pause(ctx,r->m,r->entry,0,0);
         return verdict==GRCORE_VERDICT_PAUSE?GRCORE_STEP_PAUSED:
@@ -3772,7 +3772,7 @@ jit_entry_deoptimized:
           /* A paused host call resumes only at the same call site. */
           GLWASM_Result called=call_host(r->instance,target,argv,host_results,
               r->pending_host&&r->pending_host_function==callee);
-          if(called==GLWASM_ERR_PAUSED||called==GLWASM_ERR_SUSPENDED){
+          if(called==GLWASM_CALLBACK_PAUSE||called==GLWASM_ERR_SUSPENDED){
             /* The callback owns any continuation state in its `user` value.
              * Put the exact operands back so retrying after resume repeats
              * this call once, without charging the opcode twice. */
@@ -4800,10 +4800,12 @@ static GLWASM_Trap apply_data_segment(GLWASM_Runtime *r, uint32_t index) {
 GLWASM_Result glwasm_store_instantiate(GLWASM_Store *store,
     GLWASM_Module *m, const GLWASM_HostImport *imports, size_t import_count,
     int allow_start, GLWASM_InstantiateError *error,
-    GLWASM_Runtime **out_runtime) {
+    GLWASM_Runtime **out_runtime,
+    GRCORE_Outcome *out_outcome) {
   if (out_runtime) *out_runtime = NULL;
   if (error) memset(error, 0, sizeof(*error));
-  if (!store || !m || !out_runtime || (import_count && !imports))
+  if (!store || !m || !out_runtime || !out_outcome ||
+      (import_count && !imports))
     return GLWASM_ERR_INVALID;
   if (store->run.active) return GLWASM_ERR_INVALID;
   if (m->has_start && !allow_start) {
@@ -5044,12 +5046,14 @@ GLWASM_Result glwasm_store_instantiate(GLWASM_Store *store,
     r->data_dropped[i] = 1;
   }
 
-  /* 4. The start function. */
+  /* 4. The start function. A pause in it leaves the instance made, and the
+   * run to be resumed. */
+  GRCORE_Outcome start_outcome = GRCORE_OUTCOME_FINISHED;
   if (m->has_start) {
     uint64_t results[1];
     uint32_t count = 0;
     GLWASM_Result started = glwasm_runtime_invoke_results(r, m->start, NULL,
-        0, results, &count);
+        0, results, &count, &start_outcome);
     if (started != GLWASM_OK) {
       if (error) {
         error->stage = GLWASM_INSTANTIATE_START;
@@ -5059,6 +5063,7 @@ GLWASM_Result glwasm_store_instantiate(GLWASM_Store *store,
     }
   }
   *out_runtime = r;
+  *out_outcome = start_outcome;
   return GLWASM_OK;
 }
 
@@ -5076,7 +5081,14 @@ GLWASM_Result glwasm_runtime_create(GLWASM_Module *module,
   GLWASM_Result result = glwasm_store_create(&policy, &store);
   if (result != GLWASM_OK) return result;
   store->solo = 1;
-  result = glwasm_store_instantiate(store, module, NULL, 0, 1, NULL, out);
+  /* A seam has no way to hand back a paused start function. */
+  GRCORE_Outcome outcome = GRCORE_OUTCOME_FINISHED;
+  result = glwasm_store_instantiate(store, module, NULL, 0, 1, NULL, out,
+      &outcome);
+  if (result == GLWASM_OK && outcome != GRCORE_OUTCOME_FINISHED) {
+    *out = NULL;
+    result = GLWASM_ERR_UNSUPPORTED;
+  }
   if (result != GLWASM_OK) glwasm_store_destroy(store);
   return result;
 }
@@ -5095,8 +5107,13 @@ GLWASM_Result glwasm_runtime_create_with_imports(GLWASM_Module *module,
   if (result != GLWASM_OK) return result;
   store->solo = 1;
   GLWASM_InstantiateError error;
+  GRCORE_Outcome outcome = GRCORE_OUTCOME_FINISHED;
   result = glwasm_store_instantiate(store, module, imports, import_count,
-      allow_start, &error, out);
+      allow_start, &error, out, &outcome);
+  if (result == GLWASM_OK && outcome != GRCORE_OUTCOME_FINISHED) {
+    *out = NULL;
+    result = GLWASM_ERR_UNSUPPORTED;
+  }
   if (link_error) *link_error = error.link;
   if (result != GLWASM_OK) glwasm_store_destroy(store);
   return result;
@@ -5193,29 +5210,29 @@ GLWASM_Result glwasm_runtime_unbind_boundary_context(GLWASM_Runtime *runtime) {
 }
 GLWASM_Result glwasm_runtime_invoke_export(GLWASM_Runtime *runtime,
     const char *name,const uint64_t *arguments,uint32_t argument_count,
-    uint64_t *result){
-  if(!runtime||!name)return GLWASM_ERR_INVALID;
+    uint64_t *result,GRCORE_Outcome *out_outcome){
+  if(!runtime||!name||!out_outcome)return GLWASM_ERR_INVALID;
   size_t length=strlen(name);
   for(uint32_t i=0;i<runtime->module->nexports;i++){
     GLWASM_Export *exported=&runtime->module->exports[i];
     if(exported->kind==GLWASM_EXT_FUNC&&exported->name.length==length&&
         !memcmp(exported->name.bytes,name,length))
       return glwasm_runtime_invoke(runtime,exported->index,arguments,
-          argument_count,result);
+          argument_count,result,out_outcome);
   }
   return GLWASM_ERR_INVALID;
 }
 GLWASM_Result glwasm_runtime_invoke_export_results(GLWASM_Runtime *runtime,
     const char *name,const uint64_t *arguments,uint32_t argument_count,
-    uint64_t *results,uint32_t *result_count){
-  if(!runtime||!name)return GLWASM_ERR_INVALID;
+    uint64_t *results,uint32_t *result_count,GRCORE_Outcome *out_outcome){
+  if(!runtime||!name||!out_outcome)return GLWASM_ERR_INVALID;
   size_t length=strlen(name);
   for(uint32_t i=0;i<runtime->module->nexports;i++){
     GLWASM_Export *exported=&runtime->module->exports[i];
     if(exported->kind==GLWASM_EXT_FUNC&&exported->name.length==length&&
         !memcmp(exported->name.bytes,name,length))
       return glwasm_runtime_invoke_results(runtime,exported->index,arguments,
-          argument_count,results,result_count);
+          argument_count,results,result_count,out_outcome);
   }
   return GLWASM_ERR_INVALID;
 }
@@ -5349,11 +5366,17 @@ GLWASM_Result glwasm_store_funcref(const GLWASM_Store *store,
   return GLWASM_OK;
 }
 
+/* `out_outcome` is NULL for a suspendable entry, which never pauses. */
 static GLWASM_Result finish_nested(GLWASM_Runtime *runtime,GRCORE_Result core,
-    GRCORE_Outcome outcome,uint64_t *results,uint32_t *result_count) {
+    GRCORE_Outcome outcome,uint64_t *results,uint32_t *result_count,
+    GRCORE_Outcome *out_outcome) {
   if(core==GRCORE_OK&&outcome==GRCORE_OUTCOME_PAUSED){
-    runtime->store->run.paused=1;
-    return GLWASM_ERR_PAUSED;
+    if(out_outcome){
+      runtime->store->run.paused=1;
+      *out_outcome=GRCORE_OUTCOME_PAUSED;
+      return GLWASM_OK;
+    }
+    runtime->store->run.error=GLWASM_ERR_INTERNAL;
   }
   runtime->jit_test_pause_bulk_chunks=0;
   GRCORE_Stack *stack=grcore_context_stack(runtime->store->nested_context);
@@ -5366,6 +5389,7 @@ static GLWASM_Result finish_nested(GLWASM_Runtime *runtime,GRCORE_Result core,
       core!=GRCORE_OK?map_core_result(core):
       leave!=GRCORE_OK?map_core_result(leave):GLWASM_OK;
   if(output==GLWASM_OK){
+    if(out_outcome)*out_outcome=GRCORE_OUTCOME_FINISHED;
     if(result_count)*result_count=run->result_count;
     if(results&&run->results&&results!=run->results&&run->result_count)
       memcpy(results,run->results,
@@ -5392,9 +5416,10 @@ static GLWASM_Result suspend_detach(GLWASM_Runtime *runtime,
 static GLWASM_Result invoke_nested_impl(GLWASM_Runtime *runtime,
     GRCORE_Context *context,GRCORE_EngineId caller,uintptr_t instance_token,
     const char *export_name,const uint64_t *arguments,uint32_t argument_count,
-    uint64_t *result,uint32_t *result_count,
+    uint64_t *result,uint32_t *result_count,GRCORE_Outcome *out_outcome,
     GLWASM_Suspension **out_suspension){
   if(!runtime||!context||!caller||!instance_token||!export_name||!result_count||
+      (!out_outcome&&!out_suspension)||
       (argument_count&&!arguments)||runtime->store->run.active||runtime->store->nested_active)
     return GLWASM_ERR_INVALID;
   if(out_suspension&&grcore_context_state(context)!=GRCORE_CONTEXT_RUNNING)
@@ -5481,7 +5506,7 @@ static GLWASM_Result invoke_nested_impl(GLWASM_Runtime *runtime,
   }
   if(core!=GRCORE_OK){runtime->store->run.error=map_core_result(core);
     return finish_nested(runtime,core,GRCORE_OUTCOME_FINISHED,result,
-        result_count);}
+        result_count,out_outcome);}
   GRCORE_Outcome outcome=GRCORE_OUTCOME_FINISHED;
   /* A suspendable entry never owns the run: its caller's engine does. */
   core=out_suspension?GRCORE_ERR_INVALID:grcore_run(context,execute,run,&outcome);
@@ -5501,15 +5526,16 @@ static GLWASM_Result invoke_nested_impl(GLWASM_Runtime *runtime,
   if(core==GRCORE_OK&&outcome==GRCORE_OUTCOME_PAUSED){
     runtime->store->nested_active=1;runtime->store->run.paused=1;
   }
-  return finish_nested(runtime,core,outcome,result,result_count);
+  return finish_nested(runtime,core,outcome,result,result_count,out_outcome);
 }
 
 GLWASM_Result glwasm_runtime_invoke_nested_results(GLWASM_Runtime *runtime,
     GRCORE_Context *context,GRCORE_EngineId caller,uintptr_t instance_token,
     const char *export_name,const uint64_t *arguments,uint32_t argument_count,
-    uint64_t *result,uint32_t *result_count){
+    uint64_t *result,uint32_t *result_count,GRCORE_Outcome *out_outcome){
+  if(!out_outcome)return GLWASM_ERR_INVALID;
   return invoke_nested_impl(runtime,context,caller,instance_token,export_name,
-      arguments,argument_count,result,result_count,NULL);
+      arguments,argument_count,result,result_count,out_outcome,NULL);
 }
 
 GLWASM_Result glwasm_runtime_invoke_suspendable(GLWASM_Runtime *runtime,
@@ -5520,7 +5546,7 @@ GLWASM_Result glwasm_runtime_invoke_suspendable(GLWASM_Runtime *runtime,
   if(!out_suspension)return GLWASM_ERR_INVALID;
   *out_suspension=NULL;
   return invoke_nested_impl(runtime,context,caller,instance_token,export_name,
-      arguments,argument_count,results,result_count,out_suspension);
+      arguments,argument_count,results,result_count,NULL,out_suspension);
 }
 
 /* One guest frame moved off the stack by a suspension. */
@@ -5608,7 +5634,7 @@ static GLWASM_Result suspend_detach(GLWASM_Runtime *runtime,
     store->run.error=GLWASM_ERR_OOM;
     store->run.suspended=0;
     return finish_nested(runtime,GRCORE_OK,GRCORE_OUTCOME_FINISHED,results,
-        result_count);
+        result_count,NULL);
   }
   while(grcore_stack_frame_count(stack)>base)(void)grcore_stack_pop(stack);
   GRCORE_Result leave=grcore_boundary_leave(stack,store->nested_boundary);
@@ -5731,7 +5757,7 @@ GLWASM_Result glwasm_suspension_resume(GLWASM_Suspension *suspension,
   if(core!=GRCORE_OK){
     run->error=core==GRCORE_ERR_LIMIT?GLWASM_ERR_LIMIT:map_core_result(core);
     return finish_nested(runtime,GRCORE_OK,GRCORE_OUTCOME_FINISHED,results,
-        result_count);
+        result_count,NULL);
   }
   GRCORE_Step step=execute(context,run);
   GRCORE_Outcome outcome=GRCORE_OUTCOME_FINISHED;
@@ -5741,10 +5767,7 @@ GLWASM_Result glwasm_suspension_resume(GLWASM_Suspension *suspension,
     core=run->error==GLWASM_ERR_LIMIT?GRCORE_ERR_LIMIT:GRCORE_ERR_GUEST;
   if(outcome==GRCORE_OUTCOME_PAUSED&&run->suspended)
     return suspend_detach(runtime,results,result_count,out_next);
-  if(outcome==GRCORE_OUTCOME_PAUSED){
-    store->nested_active=1;run->paused=1;
-  }
-  return finish_nested(runtime,core,outcome,results,result_count);
+  return finish_nested(runtime,core,outcome,results,result_count,NULL);
 }
 
 GLWASM_Result glwasm_runtime_last_foreign_exception(
@@ -5758,8 +5781,8 @@ GLWASM_Result glwasm_runtime_last_foreign_exception(
 GLWASM_Result glwasm_runtime_invoke_nested(GLWASM_Runtime *runtime,
     GRCORE_Context *context,GRCORE_EngineId caller,uintptr_t instance_token,
     const char *export_name,const uint64_t *arguments,uint32_t argument_count,
-    uint64_t *result){
-  if(!runtime||!result||!export_name)return GLWASM_ERR_INVALID;
+    uint64_t *result,GRCORE_Outcome *out_outcome){
+  if(!runtime||!result||!export_name||!out_outcome)return GLWASM_ERR_INVALID;
   uint32_t function=UINT32_MAX;
   size_t export_length=strlen(export_name);
   for(uint32_t i=0;i<runtime->module->nexports;i++){
@@ -5775,13 +5798,15 @@ GLWASM_Result glwasm_runtime_invoke_nested(GLWASM_Runtime *runtime,
     return GLWASM_ERR_UNSUPPORTED;
   uint32_t capacity=1;*result=0;
   return glwasm_runtime_invoke_nested_results(runtime,context,caller,
-      instance_token,export_name,arguments,argument_count,result,&capacity);
+      instance_token,export_name,arguments,argument_count,result,&capacity,
+      out_outcome);
 }
 
 GLWASM_Result glwasm_runtime_resume_nested_results(GLWASM_Runtime *runtime,
     GRCORE_Context *context,GRCORE_EngineId caller,uintptr_t instance_token,
-    uint64_t *result,uint32_t *result_count){
-  if(!runtime||!context||!result_count||!runtime->store->nested_active||
+    uint64_t *result,uint32_t *result_count,GRCORE_Outcome *out_outcome){
+  if(!runtime||!context||!result_count||!out_outcome||
+      !runtime->store->nested_active||
       runtime->store->nested_context!=context||runtime->store->nested_caller!=caller||
       runtime->store->nested_instance!=instance_token)return GLWASM_ERR_INVALID;
   if(*result_count<runtime->store->run.result_arity||
@@ -5801,17 +5826,17 @@ GLWASM_Result glwasm_runtime_resume_nested_results(GLWASM_Runtime *runtime,
     else if(step==GRCORE_STEP_UNWOUND)
       core=runtime->store->run.error==GLWASM_ERR_LIMIT?GRCORE_ERR_LIMIT:GRCORE_ERR_GUEST;
   }
-  return finish_nested(runtime,core,outcome,result,result_count);
+  return finish_nested(runtime,core,outcome,result,result_count,out_outcome);
 }
 GLWASM_Result glwasm_runtime_resume_nested(GLWASM_Runtime *runtime,
     GRCORE_Context *context,GRCORE_EngineId caller,uintptr_t instance_token,
-    uint64_t *result){
-  if(!runtime||!result||runtime->store->run.result_arity>1)
+    uint64_t *result,GRCORE_Outcome *out_outcome){
+  if(!runtime||!result||!out_outcome||runtime->store->run.result_arity>1)
     return GLWASM_ERR_INVALID;
   uint32_t capacity=1;
   *result=0;
   return glwasm_runtime_resume_nested_results(runtime,context,caller,
-      instance_token,result,&capacity);
+      instance_token,result,&capacity,out_outcome);
 }
 /* Test seam: replace the store's context with one whose fuel, guest depth
  * and stack movement are those given. Every store-owned memory and table
@@ -5981,14 +6006,14 @@ static GLWASM_Result rebind_restored_guest_frames(GLWASM_Store *store,
   return GLWASM_OK;
 }
 static GLWASM_Result finish_run(GLWASM_Runtime*r,GRCORE_Result cr,
-    GRCORE_Outcome outcome,uint64_t*out,uint32_t*result_count,int*paused){
+    GRCORE_Outcome outcome,uint64_t*out,uint32_t*result_count,
+    GRCORE_Outcome*out_outcome){
   /* runtime-core writes outcome only on success. An unwind can leave a stale
    * PAUSED value in the caller's storage, but it is never resumable. */
   const int did_pause=cr==GRCORE_OK&&r->store->run.error==GLWASM_OK&&
       r->store->run.trap==GLWASM_TRAP_NONE&&outcome==GRCORE_OUTCOME_PAUSED;
-  if(paused)*paused=did_pause;
   r->store->run.paused=did_pause;
-  if(r->store->run.paused)return GLWASM_ERR_PAUSED;
+  if(did_pause){*out_outcome=GRCORE_OUTCOME_PAUSED;return GLWASM_OK;}
   r->jit_test_pause_bulk_chunks=0;
   if(r->store->run.error!=GLWASM_OK){discard_guest_frames(r);r->store->run.active=0;
     r->store->run.bulk_active=0;free_run_args(r);return r->store->run.error;}
@@ -6003,6 +6028,7 @@ static GLWASM_Result finish_run(GLWASM_Runtime*r,GRCORE_Result cr,
   if(result_count)*result_count=r->store->run.result_count;
   if(out&&r->store->run.results&&out!=r->store->run.results&&r->store->run.result_count)
     memcpy(out,r->store->run.results,(size_t)r->store->run.result_count*sizeof(*out));
+  *out_outcome=GRCORE_OUTCOME_FINISHED;
   r->store->run.active=0;r->store->run.bulk_active=0;free_run_args(r);return GLWASM_OK;
 }
 
@@ -6213,8 +6239,9 @@ fail:
 
 void glwasm_snapshot_release(GLWASM_Snapshot*s){snapshot_free(s);}
 GLWASM_Result glwasm_runtime_invoke_results(GLWASM_Runtime*r,uint32_t fi,
-    const uint64_t*args,uint32_t nargs,uint64_t*out,uint32_t*result_count){
-  if(!r||fi>=r->module->nfuncs||(nargs&&!args)||!result_count||
+    const uint64_t*args,uint32_t nargs,uint64_t*out,uint32_t*result_count,
+    GRCORE_Outcome*out_outcome){
+  if(!r||fi>=r->module->nfuncs||(nargs&&!args)||!result_count||!out_outcome||
       r->store->run.active)return GLWASM_ERR_INVALID;
   GLWASM_Func*fn=&r->module->funcs[fi];
   if(fn->type_index>=r->module->ntypes||
@@ -6260,21 +6287,24 @@ GLWASM_Result glwasm_runtime_invoke_results(GLWASM_Runtime*r,uint32_t fi,
   GRCORE_Result cr=grcore_run(r->store->context,execute,state,&outcome);
   r->store->last_core_result = cr;
   r->store->last_outcome = outcome;
-  return finish_run(r,cr,outcome,out,result_count,NULL);
+  return finish_run(r,cr,outcome,out,result_count,out_outcome);
 }
 GLWASM_Result glwasm_runtime_invoke(GLWASM_Runtime*r,uint32_t fi,
-    const uint64_t*args,uint32_t nargs,uint64_t*out){
-  if(!r||fi>=r->module->nfuncs||!out)return GLWASM_ERR_INVALID;
+    const uint64_t*args,uint32_t nargs,uint64_t*out,
+    GRCORE_Outcome*out_outcome){
+  if(!r||fi>=r->module->nfuncs||!out||!out_outcome)return GLWASM_ERR_INVALID;
   uint32_t capacity=1;
   if(r->module->funcs[fi].type_index>=r->module->ntypes||
       r->module->types[r->module->funcs[fi].type_index].nresults>1)
     return GLWASM_ERR_UNSUPPORTED;
   *out=0;
-  return glwasm_runtime_invoke_results(r,fi,args,nargs,out,&capacity);
+  return glwasm_runtime_invoke_results(r,fi,args,nargs,out,&capacity,
+      out_outcome);
 }
 GLWASM_Result glwasm_runtime_resume_results(GLWASM_Runtime*r,uint64_t*out,
-    uint32_t*result_count,int*paused){
-  if(!r||!result_count||!r->store->run.active||!r->store->run.paused)
+    uint32_t*result_count,GRCORE_Outcome*out_outcome){
+  if(!r||!result_count||!out_outcome||!r->store->run.active||
+      !r->store->run.paused)
     return GLWASM_ERR_INVALID;
   if(*result_count<r->store->run.result_arity||
       (r->store->run.result_arity&&!out)){
@@ -6282,7 +6312,7 @@ GLWASM_Result glwasm_runtime_resume_results(GLWASM_Runtime*r,uint64_t*out,
   }
   r->store->run.result_capacity=*result_count;
   r->store->run.results=out;
-  /* `paused` describes the previous run's outcome. Clear it before the
+  /* `run.paused` describes the previous run's outcome. Clear it before the
    * restored callback is re-entered so a JIT entry cannot mistake the old
    * pause for a new poll verdict. finish_run sets it again if this resume
    * pauses a second time. */
@@ -6291,14 +6321,15 @@ GLWASM_Result glwasm_runtime_resume_results(GLWASM_Runtime*r,uint64_t*out,
   GRCORE_Result cr=grcore_resume(r->store->context,&outcome);
   r->store->last_core_result=cr;
   r->store->last_outcome=outcome;
-  return finish_run(r,cr,outcome,out,result_count,paused);
+  return finish_run(r,cr,outcome,out,result_count,out_outcome);
 }
-GLWASM_Result glwasm_runtime_resume(GLWASM_Runtime*r,uint64_t*out,int*paused){
-  if(!r||!out||!r->store->run.active||!r->store->run.paused||r->store->run.result_arity>1)
+GLWASM_Result glwasm_runtime_resume(GLWASM_Runtime*r,uint64_t*out,
+    GRCORE_Outcome*out_outcome){
+  if(!r||!out||!out_outcome||!r->store->run.active||!r->store->run.paused||r->store->run.result_arity>1)
     return GLWASM_ERR_INVALID;
   uint32_t capacity=1;
   *out=0;
-  return glwasm_runtime_resume_results(r,out,&capacity,paused);
+  return glwasm_runtime_resume_results(r,out,&capacity,out_outcome);
 }
 GLWASM_Result glwasm_runtime_pause_position(const GLWASM_Runtime*r,
     uint32_t*function,uint64_t*offset){

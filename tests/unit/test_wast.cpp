@@ -1196,6 +1196,47 @@ TEST(WastAdapter, HostCallbackRunsAtRuntimeCoresCallbackPosition) {
   EXPECT_EQ(offsets[0][1],offsets[1][1]);
 }
 
+namespace {
+GLWASM_Result answer_from_user(const GLWASM_HostCall *call,uint64_t *) {
+  return *static_cast<const GLWASM_Result *>(call->user);
+}
+}  // namespace
+
+TEST(WastAdapter, RefusedAllocationInACallbackIsRuntimeCoresOutOfMemoryUnwind) {
+  const GLWASM_TestJitMode modes[2]={GLWASM_TEST_JIT_INTERPRETER,
+      GLWASM_TEST_JIT_REQUIRE};
+  for(int tier=0;tier<2;tier++){
+    SCOPED_TRACE(tier);
+    GLWASM_Result answer=GLWASM_ERR_OOM;
+    const GLWASM_HostImport binding={.module="host.v1",.field="step",
+        .function=answer_from_user,.resume=nullptr,.user=&answer,
+        .kind=GLWASM_HOST_IMPORT_FUNCTION,.resource={},
+        .function_results=nullptr,.resume_results=nullptr,
+        .parameters=nullptr,.parameter_count=0,.results=nullptr,
+        .result_count=0};
+    const std::string source="(module (import \"host.v1\" \"step\" (func $step))"
+        " (func (export \"run\") (call $step)))";
+    GLWASM_Module *module=nullptr;GLWASM_LinkError link{};GLWASM_Result status;
+    GLWASM_Runtime *runtime=parse_and_link(source,&binding,1,&module,&link,
+        &status);
+    ASSERT_EQ(status,GLWASM_OK)<<link.reason;
+    ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,modes[tier]),GLWASM_OK);
+    GRCORE_Context *context=glwasm_runtime_context(runtime);
+    uint64_t value=0;
+    EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&value),
+        GLWASM_ERR_OOM);
+    EXPECT_EQ(grcore_context_unwind_reason(context),
+        GRCORE_UNWIND_OUT_OF_MEMORY);
+    /* Another failure is the callback's own, not an unwind; and the next run
+     * starts with no reason. */
+    answer=GLWASM_ERR_LINK;
+    EXPECT_EQ(step::invoke_export(runtime,"run",nullptr,0,&value),
+        GLWASM_ERR_LINK);
+    EXPECT_EQ(grcore_context_unwind_reason(context),GRCORE_UNWIND_NONE);
+    glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
+  }
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

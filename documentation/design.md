@@ -419,6 +419,12 @@ same step again. An invoked export that is itself an import has no frame and
 so no position. A suspension moves the frames off the stack and keeps no
 position; the resume callback begins one.
 
+An allocation refused inside a run this library started, by the engine or by
+a host callback answering `GLWASM_ERR_OOM`, ends the run through
+`grcore_context_unwind_out_of_memory`, so `grcore_context_unwind_reason` says
+why. The invocation still returns `GLWASM_ERR_OOM`. A nested invocation inside
+the calling engine's run returns the code and leaves the run to that engine.
+
 The mixed-engine boundary API stores engine identity, an opaque instance token,
 and foreign exception origin/identity in runtime-core activation state. It does
 not store or interpret heap addresses. A test-only provider fixture exercises

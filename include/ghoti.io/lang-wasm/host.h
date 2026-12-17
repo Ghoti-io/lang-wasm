@@ -124,6 +124,12 @@ GLWASM_API GLWASM_Result glwasm_runtime_unbind_boundary_context(
  * (a/stack.h): dispatch step 0 and the count of the polls made through
  * ::grcore_runtime_poll. An invoked export that is itself an imported host
  * function has no Wasm frame, so it has no position of its own.
+ *
+ * A callback that answers ::GLWASM_ERR_OOM inside a run this library started
+ * ends the run as runtime-core's out-of-memory unwind: the invocation returns
+ * ::GLWASM_ERR_OOM and ::grcore_context_unwind_reason reads
+ * ::GRCORE_UNWIND_OUT_OF_MEMORY. Inside a run the calling engine started, the
+ * invocation returns ::GLWASM_ERR_OOM and that engine decides.
  */
 
 /** Scalar compatibility callback. It supports zero or one result. Return

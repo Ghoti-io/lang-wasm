@@ -4170,6 +4170,20 @@ static GRCORE_Step execute(GRCORE_Context *ctx, void *opaque) {
   return step;
 }
 
+/* The entry of a run this library started. An allocation refused inside it,
+ * by the engine or by a host callback that answered OOM, ends the run as
+ * runtime-core's out-of-memory unwind, so the context's reason says so. A
+ * nested entry calls execute() itself and reports OOM to the engine whose run
+ * it is. */
+static GRCORE_Step execute_owned(GRCORE_Context *ctx, void *opaque) {
+  Run *run = opaque;
+  GRCORE_Step step = execute(ctx, opaque);
+  if (step != GRCORE_STEP_PAUSED && run && run->error == GLWASM_ERR_OOM &&
+      grcore_context_unwind_out_of_memory(ctx) == GRCORE_OK)
+    return GRCORE_STEP_UNWOUND;
+  return step;
+}
+
 /* ------------------------------------------------------------------ */
 /* The store                                                          */
 /* ------------------------------------------------------------------ */
@@ -5542,7 +5556,7 @@ static GLWASM_Result invoke_nested_impl(GLWASM_Runtime *runtime,
         result_count,out_outcome);}
   GRCORE_Outcome outcome=GRCORE_OUTCOME_FINISHED;
   /* A suspendable entry never owns the run: its caller's engine does. */
-  core=out_suspension?GRCORE_ERR_INVALID:grcore_run(context,execute,run,&outcome);
+  core=out_suspension?GRCORE_ERR_INVALID:grcore_run(context,execute_owned,run,&outcome);
   if(core==GRCORE_ERR_INVALID){
     /* An embedding engine may already be running on this context. In that
      * case its entry owns the eventual pause; retain only the Wasm frames. */
@@ -6223,7 +6237,7 @@ GLWASM_Result glwasm_runtime_restore(GLWASM_Runtime*r,const GLWASM_Snapshot*s){
     tabs[i]=gcu_allocator_calloc(g,(size_t)s->table_sizes[i],sizeof(uint64_t));if(!tabs[i])goto fail;
     memcpy(tabs[i],s->tables[i],(size_t)s->table_sizes[i]*sizeof(uint64_t));}
   if(s->nargs)memcpy(args,s->args,s->nargs*sizeof(*args));
-  {GRCORE_RestoreEnv env=GRCORE_RESTORE_ENV_INIT(NULL,NULL,execute,&store->run,"wasm");
+  {GRCORE_RestoreEnv env=GRCORE_RESTORE_ENV_INIT(NULL,NULL,execute_owned,&store->run,"wasm");
    GRCORE_Result cr=grcore_context_restore(store->context,s->core,&env);
    if(cr!=GRCORE_OK){failure=GLWASM_ERR_INVALID;goto fail;}}
   if(rebind_restored_guest_frames(store,s)!=GLWASM_OK){failure=GLWASM_ERR_INTERNAL;goto fail;}
@@ -6317,7 +6331,7 @@ GLWASM_Result glwasm_runtime_invoke_results(GLWASM_Runtime*r,uint32_t fi,
   state->jit_entry_attempted=0;state->jit_pending=0;state->active=1;
   for(uint32_t i=0;i<nargs;i++)state->args[i]=args[i];
   GRCORE_Outcome outcome=GRCORE_OUTCOME_FINISHED;
-  GRCORE_Result cr=grcore_run(r->store->context,execute,state,&outcome);
+  GRCORE_Result cr=grcore_run(r->store->context,execute_owned,state,&outcome);
   r->store->last_core_result = cr;
   r->store->last_outcome = outcome;
   return finish_run(r,cr,outcome,out,result_count,out_outcome);

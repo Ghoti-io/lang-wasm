@@ -118,6 +118,14 @@ GLWASM_API GLWASM_Result glwasm_runtime_bind_boundary_context(
 GLWASM_API GLWASM_Result glwasm_runtime_unbind_boundary_context(
     GLWASM_Runtime *runtime);
 
+/*
+ * A callback is made from a call instruction of the calling instance, and
+ * inside it that instance's top frame is in runtime-core's callback position
+ * (a/stack.h): dispatch step 0 and the count of the polls made through
+ * ::grcore_runtime_poll. An invoked export that is itself an imported host
+ * function has no Wasm frame, so it has no position of its own.
+ */
+
 /** Scalar compatibility callback. It supports zero or one result. Return
  * ::GLWASM_CALLBACK_PAUSE, or ::GLWASM_ERR_SUSPENDED inside an invocation made by
  * ::glwasm_runtime_invoke_suspendable, only when the import binding also
@@ -435,7 +443,10 @@ GLWASM_API GLWASM_Result glwasm_runtime_resume(GLWASM_Runtime *runtime,
 GLWASM_API GLWASM_Result glwasm_runtime_resume_results(
     GLWASM_Runtime *runtime,uint64_t *results,uint32_t *result_count,
     GRCORE_Outcome *out_outcome);
-/** Read the paused Wasm function index and module byte offset. */
+/** Read the paused Wasm function index and module byte offset. The index is
+ * in the module of the instance whose frame is innermost, which after a call
+ * into another instance is not the one invoked. ::GLWASM_ERR_INVALID when no
+ * Wasm frame holds the pause. */
 GLWASM_API GLWASM_Result glwasm_runtime_pause_position(
     const GLWASM_Runtime *runtime, uint32_t *function, uint64_t *module_offset);
 

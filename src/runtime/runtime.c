@@ -1776,8 +1776,19 @@ static GLWASM_HostValueType host_value_type(GLWASM_ValType type) {
 
 /* Call a host function on behalf of `caller`, the instance whose code made
  * the call. */
+/* The guest operation a host callback is made from: the calling instance's
+ * frame is the top one, and this is where it is. */
+typedef struct CallSite {
+  const GLWASM_Module *module;
+  uint32_t function;
+  uint64_t offset;
+} CallSite;
+
+/* `site` is NULL for an invoked export that is itself an import: there is no
+ * guest frame, so there is no position to extend. */
 static GLWASM_Result call_host(GLWASM_Runtime *caller, const StoreFunc *f,
-    const uint64_t *arguments, uint64_t *results, int resume) {
+    const uint64_t *arguments, uint64_t *results, int resume,
+    const CallSite *site) {
   if(!caller||!f||f->instance||(!f->host.function&&!f->host.function_results))
     return GLWASM_ERR_LINK;
   const GLWASM_TypeDef *type=f->type;
@@ -1804,6 +1815,19 @@ static GLWASM_Result call_host(GLWASM_Runtime *caller, const StoreFunc *f,
   GRCORE_Result cr=grcore_activation_enter(stack,GRCORE_ACTIVATION_NATIVE,
       call.engine,true,NULL,&activation);
   if(cr!=GRCORE_OK)return map_core_result(cr);
+  /* Inside the callback the poll identity is this call's position, dispatch
+   * step 0 (a call instruction invokes one callback), and the count of the
+   * polls the callback has made. */
+  if(site){
+    GRCORE_FrameRef frame=grcore_stack_top(stack);
+    cr=wasm_set_guest_frame_identity(stack,frame,site->module,site->function,
+        site->offset);
+    if(cr==GRCORE_OK)cr=grcore_stack_callback_begin(stack,frame,0);
+    if(cr!=GRCORE_OK){
+      (void)grcore_activation_leave(stack,activation);
+      return GLWASM_ERR_INTERNAL;
+    }
+  }
   GLWASM_Result result_code;
   if(binding->function_results){
     result_code=resume
@@ -1818,6 +1842,12 @@ static GLWASM_Result call_host(GLWASM_Runtime *caller, const StoreFunc *f,
   if(cr!=GRCORE_OK){
     return map_core_result(cr);
   }
+  /* A callback that asked to pause, or suspended, has not returned for good:
+   * the pause is taken inside it, and resume enters it again. */
+  if(site&&result_code!=GLWASM_CALLBACK_PAUSE&&
+      result_code!=GLWASM_ERR_SUSPENDED&&
+      grcore_stack_callback_end(stack,grcore_stack_top(stack))!=GRCORE_OK)
+    return GLWASM_ERR_INTERNAL;
   /* A host callback that returns CALLBACK_PAUSE is a resumable state-machine step.
    * Its C activation is closed here; execute() restores the Wasm call operands
    * and retries this callback when the context resumes. */
@@ -1915,8 +1945,10 @@ static uint32_t wasm_jit_host_call(void *environment, uint64_t function,
   }
   int resume = run->pending_host &&
       run->pending_host_function == instruction.a;
+  const CallSite site = {runtime->module, (uint32_t)function,
+      caller->translated->offsets[pc]};
   GLWASM_Result called = call_host(runtime, target, arguments,
-      result_values, resume);
+      result_values, resume, &site);
   if (called == GLWASM_OK) {
     run->pending_host = 0;
     return 0u;
@@ -3453,7 +3485,7 @@ static GRCORE_Step execute_impl(GRCORE_Context *ctx, void *opaque) {
     if(!entry->instance){
       uint64_t *results=r->results;
       GLWASM_Result called=call_host(r->instance,entry,r->args,results,
-          r->pending_host&&r->pending_host_function==r->entry);
+          r->pending_host&&r->pending_host_function==r->entry,NULL);
       if(called==GLWASM_ERR_SUSPENDED){
         r->pending_host=1;r->pending_host_function=r->entry;
         r->suspended=1;return GRCORE_STEP_PAUSED;
@@ -3770,8 +3802,9 @@ jit_entry_deoptimized:
           if(nres&&!host_results){gcu_allocator_free(call_alloc,argv);
             r->error=GLWASM_ERR_OOM;return GRCORE_STEP_FINISHED;}
           /* A paused host call resumes only at the same call site. */
+          const CallSite site={r->m,fi,fn->translated->offsets[pc]};
           GLWASM_Result called=call_host(r->instance,target,argv,host_results,
-              r->pending_host&&r->pending_host_function==callee);
+              r->pending_host&&r->pending_host_function==callee,&site);
           if(called==GLWASM_CALLBACK_PAUSE||called==GLWASM_ERR_SUSPENDED){
             /* The callback owns any continuation state in its `user` value.
              * Put the exact operands back so retrying after resume repeats
@@ -6334,9 +6367,14 @@ GLWASM_Result glwasm_runtime_resume(GLWASM_Runtime*r,uint64_t*out,
 GLWASM_Result glwasm_runtime_pause_position(const GLWASM_Runtime*r,
     uint32_t*function,uint64_t*offset){
   if(!r||!function||!offset||!r->store->run.paused)return GLWASM_ERR_INVALID;
+  /* A nested invocation pauses the adopted context, not the store's own. */
+  const GRCORE_Context *context=r->store->nested_active
+      ?r->store->nested_context:r->store->context;
   GRCORE_PollIdentity identity;
-  GRCORE_Result result=grcore_context_poll_identity(r->store->context,&identity);
-  if(result!=GRCORE_OK||identity.function>UINT32_MAX)return GLWASM_ERR_INVALID;
+  GRCORE_Result result=grcore_context_poll_identity(context,&identity);
+  if(result!=GRCORE_OK||identity.engine!=r->store->run.engine)
+    return GLWASM_ERR_INVALID;
+  /* The identity's high half names the module; the low half is the index. */
   *function=(uint32_t)identity.function;*offset=identity.offset;return GLWASM_OK;
 }
 GLWASM_Result glwasm_runtime_request_test_pause(GLWASM_Runtime*r){if(!r||r->store->run.active)return GLWASM_ERR_INVALID;GRCORE_Port*port=NULL;if(grcore_context_port(r->store->context,&port)!=GRCORE_OK)return GLWASM_ERR_OOM;GRCORE_Result cr=grcore_port_post(port,GRCORE_REQUEST_INTERRUPT);grcore_port_release(port);return cr==GRCORE_OK?GLWASM_OK:GLWASM_ERR_INTERNAL;}

@@ -475,6 +475,10 @@ TEST(WasmBoundary, NestedInvocationPauseResumesAndLimitUnwindStaysLimit) {
   ASSERT_EQ(grcore_context_state(context),GRCORE_CONTEXT_PAUSED);
   const size_t paused_frames=grcore_stack_frame_count(
       grcore_context_stack(context));
+  uint32_t paused_function=99;uint64_t paused_offset=0;
+  EXPECT_EQ(glwasm_runtime_pause_position(wasm,&paused_function,&paused_offset),
+      GLWASM_OK);
+  EXPECT_EQ(paused_function,0u);
   GLWASM_Runtime *other_wasm=nullptr;
   ASSERT_EQ(glwasm_runtime_create(m,&other_wasm),GLWASM_OK);
   EXPECT_EQ(step::invoke_nested(other_wasm,context,caller,0x1236,

@@ -409,6 +409,16 @@ runtime-core's continuation record and call request are for a callback that
 asks for guest code to be run and is resumed with its result. No host callback
 of this library can ask for that, so neither is used.
 
+A host callback does run at runtime-core's callback position. The calling
+frame records the call instruction, dispatch step 0 (a call invokes one
+callback), and the engine begins the position before the callback and ends it
+when the callback returns for good, so that a poll the callback makes has an
+identity of its own, equal in both tiers. A callback that asks to pause has
+not returned: the pause is taken inside it, and the resume callback begins the
+same step again. An invoked export that is itself an import has no frame and
+so no position. A suspension moves the frames off the stack and keeps no
+position; the resume callback begins one.
+
 The mixed-engine boundary API stores engine identity, an opaque instance token,
 and foreign exception origin/identity in runtime-core activation state. It does
 not store or interpret heap addresses. A test-only provider fixture exercises

@@ -13,6 +13,7 @@
 #include "runtime/runtime.h"
 #include "step.h"
 #include <ghoti.io/lang-wasm/parse.h>
+#include <ghoti.io/runtime-core/a/stack.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -1081,6 +1082,118 @@ TEST(WastAdapter, PauseInAStartFunctionLeavesTheInstanceToBeResumed) {
   EXPECT_EQ(step::invoke_export(runtime,"get",nullptr,0,&value),GLWASM_OK);
   EXPECT_EQ(value,77u);
   glwasm_store_destroy(store);glwasm_module_destroy(module);
+}
+
+namespace {
+struct PollSite {
+  GRCORE_PollIdentity identity;
+  GRCORE_CallbackPosition entry;
+  GRCORE_CallbackPosition polled;
+};
+struct PositionProbe {
+  std::vector<PollSite> calls;
+  std::vector<GRCORE_CallbackPosition> resumes;
+};
+GRCORE_CallbackPosition read_position(GRCORE_Context *context) {
+  GRCORE_Stack *stack=grcore_context_stack(context);
+  GRCORE_CallbackPosition position{};
+  (void)grcore_stack_callback_position(stack,grcore_stack_top(stack),&position);
+  return position;
+}
+GLWASM_Result probe_call(const GLWASM_HostCall *call,uint64_t *result) {
+  auto *probe=static_cast<PositionProbe *>(call->user);
+  PollSite site{};
+  site.entry=read_position(call->context);
+  for(int i=0;i<3;i++)
+    if(grcore_runtime_poll(call->context,0,GRCORE_Location{"probe",0})!=GRCORE_OK)
+      return GLWASM_ERR_INTERNAL;
+  site.polled=read_position(call->context);
+  GRCORE_Stack *stack=grcore_context_stack(call->context);
+  if(grcore_stack_identity(stack,grcore_stack_top(stack),&site.identity)!=GRCORE_OK)
+    return GLWASM_ERR_INTERNAL;
+  probe->calls.push_back(site);
+  *result=1;
+  return probe->calls.size()==2?GLWASM_CALLBACK_PAUSE:GLWASM_OK;
+}
+GLWASM_Result probe_resume(const GLWASM_HostCall *call,uint64_t *result) {
+  auto *probe=static_cast<PositionProbe *>(call->user);
+  probe->resumes.push_back(read_position(call->context));
+  *result=1;
+  return GLWASM_OK;
+}
+}  // namespace
+
+TEST(WastAdapter, HostCallbackRunsAtRuntimeCoresCallbackPosition) {
+  uint64_t offsets[2][2]={};
+  const GLWASM_TestJitMode modes[2]={GLWASM_TEST_JIT_INTERPRETER,
+      GLWASM_TEST_JIT_REQUIRE};
+  for(int tier=0;tier<2;tier++){
+    SCOPED_TRACE(tier);
+    PositionProbe probe;
+    const GLWASM_HostImport imports[]={
+        {.module="host.v1",.field="probe",.function=probe_call,
+         .resume=probe_resume,.user=&probe,.kind=GLWASM_HOST_IMPORT_FUNCTION,
+         .resource={},.function_results=nullptr,.resume_results=nullptr,
+         .parameters=nullptr,.parameter_count=0,.results=kHostI32,
+         .result_count=1}};
+    const std::string source=
+        "(module (import \"host.v1\" \"probe\" (func $probe (result i32)))"
+        " (func (export \"run\") (result i32)"
+        "  (i32.add (call $probe) (call $probe))))";
+    GLWASM_Module *module=nullptr;GLWASM_LinkError link{};GLWASM_Result status;
+    GLWASM_Runtime *runtime=parse_and_link(source,imports,1,&module,&link,
+        &status);
+    ASSERT_EQ(status,GLWASM_OK)<<link.reason;
+    ASSERT_EQ(glwasm_runtime_test_set_jit_mode(runtime,modes[tier]),GLWASM_OK);
+    uint64_t value=0;
+    GRCORE_Outcome outcome=GRCORE_OUTCOME_FINISHED;
+    ASSERT_EQ(glwasm_runtime_invoke_export(runtime,"run",nullptr,0,&value,
+        &outcome),GLWASM_OK);
+    ASSERT_EQ(outcome,GRCORE_OUTCOME_PAUSED);
+    ASSERT_EQ(probe.calls.size(),2u);
+    for(const PollSite &site:probe.calls){
+      EXPECT_EQ(site.entry.in_callback,1u);
+      EXPECT_EQ(site.entry.step,0u);
+      EXPECT_EQ(site.entry.poll_index,0u);
+      EXPECT_EQ(site.entry.continuation,0u);
+      EXPECT_EQ(site.polled.in_callback,1u);
+      /* The index of the latest of three polls, counted from 0. */
+      EXPECT_EQ(site.polled.poll_index,2u);
+      EXPECT_EQ(static_cast<uint32_t>(site.identity.function),1u);
+    }
+    EXPECT_LT(probe.calls[0].identity.offset,probe.calls[1].identity.offset);
+    /* The pause is taken inside the callback that asked for it. */
+    GRCORE_Context *context=glwasm_runtime_context(runtime);
+    GRCORE_PollIdentity paused_at{};
+    GRCORE_CallbackPosition position{};
+    ASSERT_EQ(grcore_context_poll_identity(context,&paused_at),GRCORE_OK);
+    ASSERT_EQ(grcore_context_poll_callback(context,&position),GRCORE_OK);
+    EXPECT_EQ(paused_at.function,probe.calls[1].identity.function);
+    EXPECT_EQ(paused_at.offset,probe.calls[1].identity.offset);
+    EXPECT_EQ(position.in_callback,1u);
+    EXPECT_EQ(position.poll_index,probe.calls[1].polled.poll_index);
+    uint32_t function=0;uint64_t offset=0;
+    ASSERT_EQ(glwasm_runtime_pause_position(runtime,&function,&offset),GLWASM_OK);
+    EXPECT_EQ(function,1u);
+    EXPECT_EQ(offset,probe.calls[1].identity.offset);
+    ASSERT_EQ(glwasm_runtime_resume(runtime,&value,&outcome),GLWASM_OK);
+    ASSERT_EQ(outcome,GRCORE_OUTCOME_FINISHED);
+    EXPECT_EQ(value,2u);
+    ASSERT_EQ(probe.resumes.size(),1u);
+    EXPECT_EQ(probe.resumes[0].in_callback,1u);
+    EXPECT_EQ(probe.resumes[0].step,0u);
+    EXPECT_EQ(probe.resumes[0].poll_index,0u);
+    offsets[tier][0]=probe.calls[0].identity.offset;
+    offsets[tier][1]=probe.calls[1].identity.offset;
+    if(modes[tier]==GLWASM_TEST_JIT_REQUIRE){
+      GLWASM_JitCacheStats stats{};
+      ASSERT_EQ(glwasm_runtime_test_jit_stats(runtime,1,&stats),GLWASM_OK);
+      EXPECT_GT(stats.compiled_entries,0u);
+    }
+    glwasm_runtime_destroy(runtime);glwasm_module_destroy(module);
+  }
+  EXPECT_EQ(offsets[0][0],offsets[1][0]);
+  EXPECT_EQ(offsets[0][1],offsets[1][1]);
 }
 
 int main(int argc, char ** argv) {
